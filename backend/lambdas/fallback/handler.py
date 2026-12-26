@@ -1,9 +1,10 @@
 """Fallback Lambda handler for failed agent recovery.
 
 Invoked by Step Functions Catch blocks when an agent fails after all
-retries.  Attempts to serve cached data from S3 first; if no cache
-exists, calls Bedrock with Nova Lite directly to generate best-effort
-recommendations.
+retries. It asks Amazon Nova Lite for a clearly labelled best-effort answer
+that follows the same schema as the failed agent, so the itinerary can still
+be assembled. Fallback data is flagged ``is_fallback`` and the merge step
+shows the user a notice.
 
 Runtime: Python 3.12
 Trigger: Step Functions Catch block
@@ -11,290 +12,155 @@ Timeout: 30 seconds
 
 Environment variables:
     ITINERARY_TABLE_NAME: DynamoDB ItineraryStore table name.
-    CIRCUIT_BREAKER_TABLE_NAME: DynamoDB CircuitBreakerTable name.
-    ARTIFACT_BUCKET_NAME: S3 ArtifactStore bucket name.
 """
 
 import json
 import logging
 import os
-from datetime import datetime, timezone
 
 import boto3
 
-from Agentic_AI_With_step_functions.backend.shared.cache import read_cache
-from Agentic_AI_With_step_functions.backend.shared.prompts import build_system_prompt, build_user_message
+from backend.shared.agent_runtime import update_agent_status
+from backend.shared.grounded_search import GroundingError, extract_json
+from backend.shared.prompts import build_system_prompt, build_user_message
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
 FALLBACK_MODEL = "us.amazon.nova-lite-v1:0"
 
-# Maps agent names to the S3 cache service prefixes they use.
-AGENT_CACHE_PREFIXES: dict[str, list[str]] = {
-    "destination_researcher": ["irctc", "flights", "accommodations"],
-    "budget_optimizer": ["pricing"],
-    "weather_analyzer": ["imd"],
-    "experience_curator": ["tourism"],
-}
+_COMMON_RULES = (
+    "Live data is unavailable, so give conservative estimates from general knowledge. "
+    "Never invent train numbers, flight numbers or the names of specific hotels: use null "
+    "for anything you are not sure exists. Money is in INR. "
+)
 
-# Agent-specific fallback prompt instructions for Nova Lite best-effort generation.
 AGENT_FALLBACK_PROMPTS: dict[str, dict[str, str]] = {
     "destination_researcher": {
         "name": "Destination Researcher (Fallback)",
-        "role": (
-            "Generate best-effort Indian destination recommendations "
-            "when live data is unavailable."
-        ),
+        "role": "Estimate how to travel from the starting city to the destination.",
         "instructions": (
-            "Based on the trip request, suggest relevant Indian destinations, "
-            "transport options, and accommodations. Use your general knowledge. "
-            "Respond ONLY with valid JSON matching this schema:\n"
-            '{"destinations": [{"name": str, "relevance_score": float, '
-            '"highlights": [str], "travel_tips": [str]}], '
-            '"transport_options": [{"mode": str, "from": str, "to": str, '
-            '"duration_hours": float, "estimated_cost_inr": int}], '
-            '"accommodations": [{"name": str, "type": str, "location": str, '
-            '"cost_per_night_inr": int}]}'
+            _COMMON_RULES
+            + "Describe 2 to 3 realistic ways to travel (train, bus, flight, taxi) and 3 typical stay types. "
+            "Respond ONLY with JSON:\n"
+            '{"transport_options": [{"id": str, "mode": "train|flight|bus|car", "name": str, "number": null, '
+            '"from": str, "to": str, "departure": null, "arrival": null, "duration_hours": float, '
+            '"arrival_day_offset": 0, "fares_by_class": {"SL|3A|BUS|ECO|CAB": int}, "fare_inr": int, '
+            '"fare_unit": "per_person|per_vehicle", "frequency": str, "transfer": null}], '
+            '"accommodations": [{"name": str, "type": "hotel|hostel|homestay|guesthouse", "area": str, '
+            '"price_band": "budget|mid|premium", "cost_per_night_inr": int, "rating": null}], '
+            '"route": {"distance_km": float, "drive_hours": float}}'
         ),
     },
     "budget_optimizer": {
         "name": "Budget Optimizer (Fallback)",
-        "role": (
-            "Generate best-effort budget breakdown in INR "
-            "when live pricing data is unavailable."
-        ),
+        "role": "Estimate a rough budget in INR.",
         "instructions": (
-            "Based on the trip request, produce economy and comfort budget tiers "
-            "with breakdowns. Use your general knowledge of Indian travel costs. "
-            "Respond ONLY with valid JSON matching this schema:\n"
-            '{"budget_tiers": [{"tier": "economy"|"comfort", "total_inr": int, '
-            '"breakdown": {"transport": int, "accommodation": int, "food": int, '
-            '"activities": int, "contingency": int}}], '
-            '"overage_flag": bool, "savings_tips": [str]}'
+            _COMMON_RULES
+            + "Respond ONLY with JSON:\n"
+            '{"budget_tiers": [{"tier": "economy|comfort", "total_inr": int, "per_person_inr": int, '
+            '"breakdown": {"transport": int, "accommodation": int, "food": int, "local_transport": int, '
+            '"activities": int, "contingency": int}, "assumptions": {}}], "selected_tier": "economy", '
+            '"overage_flag": bool, "overage_amount_inr": int, "savings_tips": [str]}'
         ),
     },
     "weather_analyzer": {
         "name": "Weather Analyzer (Fallback)",
-        "role": (
-            "Generate best-effort weather forecasts and advisories "
-            "when the IMD API is unavailable."
-        ),
+        "role": "Describe typical weather for the destination and dates.",
         "instructions": (
-            "Based on the trip request destinations and dates, produce daily "
-            "weather forecasts and seasonal advisories using general knowledge. "
-            "Respond ONLY with valid JSON matching this schema:\n"
-            '{"daily_forecasts": [{"date": str, "destination": str, '
-            '"temp_min_c": float, "temp_max_c": float, '
-            '"precipitation_pct": int, "conditions": str}], '
-            '"advisories": [str], "monsoon_warning": bool}'
+            _COMMON_RULES
+            + "Respond ONLY with JSON:\n"
+            '{"daily_forecasts": [{"date": "YYYY-MM-DD", "destination": str, "temp_min_c": float, '
+            '"temp_max_c": float, "precipitation_pct": int, "conditions": str, "basis": "typical_month"}], '
+            '"advisories": [str], "packing_suggestions": [str], "monsoon_warning": bool, '
+            '"data_basis": "typical_month"}'
         ),
     },
     "experience_curator": {
         "name": "Experience Curator (Fallback)",
-        "role": (
-            "Generate best-effort local experience recommendations "
-            "when tourism APIs are unavailable."
-        ),
+        "role": "Suggest well-known things to do at the destination.",
         "instructions": (
-            "Based on the trip request, suggest local experiences including "
-            "street food, cultural activities, and festivals. "
-            "Respond ONLY with valid JSON matching this schema:\n"
-            '{"experiences": [{"name": str, "type": '
-            '"food"|"culture"|"adventure"|"relaxation"|"shopping", '
-            '"description": str, "estimated_cost_inr": int, "location": str}], '
-            '"festival_events": [{"name": str, "date": str, '
-            '"description": str, "location": str}]}'
+            _COMMON_RULES
+            + "Only name landmarks and dishes that are famous and certain to exist. Respond ONLY with JSON:\n"
+            '{"experiences": [{"name": str, "type": "food|culture|adventure|relaxation|shopping|sightseeing", '
+            '"description": str, "area": str, "cost_inr": int, "best_time_of_day": "morning|afternoon|evening|any"}], '
+            '"festival_events": []}'
         ),
     },
 }
 
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-
 def _get_table():
-    """Return a boto3 DynamoDB Table resource for the ItineraryStore."""
-    dynamodb = boto3.resource("dynamodb")
-    return dynamodb.Table(os.environ["ITINERARY_TABLE_NAME"])
+    """Return the ItineraryStore DynamoDB table."""
+    return boto3.resource("dynamodb").Table(os.environ["ITINERARY_TABLE_NAME"])
 
 
-def _update_agent_status(table, itinerary_id: str, agent_name: str, status: str) -> None:
-    """Update the failed agent's status in the ItineraryStore.
-
-    Args:
-        table: DynamoDB Table resource.
-        itinerary_id: The itinerary identifier.
-        agent_name: The agent key (e.g. "destination_researcher").
-        status: New status value (e.g. "fallback").
-    """
-    now_iso = datetime.now(timezone.utc).isoformat()
-    table.update_item(
-        Key={"itinerary_id": itinerary_id},
-        UpdateExpression="SET agents_status.#agent = :status, updated_at = :now",
-        ExpressionAttributeNames={"#agent": agent_name},
-        ExpressionAttributeValues={":status": status, ":now": now_iso},
-    )
-
-
-def _try_cached_data(agent_name: str, trip_request: dict) -> dict | None:
-    """Attempt to read cached API responses for the failed agent from S3.
-
-    Looks up each cache prefix associated with the agent and merges any
-    cached data found into a single dict.
-
-    Args:
-        agent_name: The agent that failed (e.g. "weather_analyzer").
-        trip_request: The original trip request dict (used to derive cache keys).
-
-    Returns:
-        A merged dict of cached data, or ``None`` if no cache entries exist.
-    """
-    prefixes = AGENT_CACHE_PREFIXES.get(agent_name, [])
-    if not prefixes:
-        return None
-
-    dates = trip_request.get("dates", {})
-    cache_suffix = f"{dates.get('start', '')}_{dates.get('end', '')}"
-
-    merged: dict = {}
-    for prefix in prefixes:
-        cached = read_cache(prefix, cache_suffix)
-        if cached is not None:
-            merged[prefix] = cached
-
-    return merged if merged else None
+def _notice(agent_name: str, message: str) -> dict:
+    return {"section": agent_name, "message": message, "type": "best_effort"}
 
 
 def _generate_with_nova_lite(agent_name: str, trip_request: dict) -> dict:
-    """Call Bedrock Nova Lite directly to generate best-effort output.
-
-    Bypasses the circuit breaker since this is already the fallback path.
+    """Ask Nova Lite for a best-effort answer in the agent's schema.
 
     Args:
         agent_name: The agent that failed.
-        trip_request: The original trip request dict.
+        trip_request: The (resolved) trip request.
 
     Returns:
-        Parsed JSON dict from Nova Lite's response.
+        Parsed JSON dict.
 
     Raises:
-        ValueError: If the LLM response cannot be parsed as JSON.
+        ValueError: If the answer cannot be parsed.
     """
-    prompt_config = AGENT_FALLBACK_PROMPTS.get(agent_name)
-    if not prompt_config:
+    config = AGENT_FALLBACK_PROMPTS.get(agent_name)
+    if not config:
         logger.warning("No fallback prompt for agent %s", agent_name)
         return {}
 
-    system_prompt = build_system_prompt(
-        agent_name=prompt_config["name"],
-        agent_role=prompt_config["role"],
-        agent_instructions=prompt_config["instructions"],
-    )
-
-    user_text = f"Trip request: {json.dumps(trip_request)}"
-    messages = build_user_message(user_text)
-
-    client = boto3.client("bedrock-runtime")
-    response = client.converse(
+    system_prompt = build_system_prompt(config["name"], config["role"], config["instructions"])
+    response = boto3.client("bedrock-runtime").converse(
         modelId=FALLBACK_MODEL,
-        messages=messages,
+        messages=build_user_message(f"Trip request: {json.dumps(trip_request, default=str)}"),
         system=[{"text": system_prompt}],
+        inferenceConfig={"maxTokens": 2500, "temperature": 0},
     )
-
     try:
-        content_blocks = response["output"]["message"]["content"]
-        text = content_blocks[0]["text"]
-        return json.loads(text)
-    except (KeyError, IndexError, json.JSONDecodeError) as exc:
+        text = "".join(b.get("text", "") for b in response["output"]["message"]["content"])
+        return extract_json(text)
+    except (KeyError, TypeError, GroundingError) as exc:
         raise ValueError(f"Failed to parse Nova Lite fallback response: {exc}") from exc
 
 
-# ---------------------------------------------------------------------------
-# Lambda entry point
-# ---------------------------------------------------------------------------
-
-
 def handler(event, context):
-    """Lambda entry point invoked by Step Functions Catch block.
-
-    Expects ``event`` to contain:
-        - ``itinerary_id``: The itinerary identifier.
-        - ``trip_request``: The original trip request dict.
-        - ``agent_name``: Which agent failed (e.g. "destination_researcher").
-        - ``error`` (optional): Error details from the failed agent.
-
-    Steps:
-        1. Extract agent name and trip request from the event.
-        2. Update agent status to "fallback" in DynamoDB.
-        3. Try to read cached data from S3 for the failed agent.
-        4. If cached data exists, return it with is_fallback=true and
-           "stale_data" annotation.
-        5. If no cached data, call Nova Lite to generate best-effort output.
-        6. Return fallback output with is_fallback=true and appropriate
-           annotation.
+    """Lambda entry point invoked by a Step Functions Catch block.
 
     Args:
-        event: Step Functions Catch block input dict.
+        event: ``{"itinerary_id", "trip_request", "agent_name", "error"?}``.
         context: Lambda context (unused).
 
     Returns:
-        Agent-compatible output dict with ``is_fallback: true``.
+        Agent-shaped output with ``is_fallback: true`` and a notice.
     """
     itinerary_id = event["itinerary_id"]
     trip_request = event["trip_request"]
     agent_name = event["agent_name"]
-    error_info = event.get("error", {})
+    logger.info("Fallback invoked for agent=%s itinerary=%s error=%s", agent_name, itinerary_id, json.dumps(event.get("error", {}), default=str))
 
-    logger.info(
-        "Fallback invoked for agent=%s itinerary=%s error=%s",
-        agent_name,
-        itinerary_id,
-        json.dumps(error_info) if isinstance(error_info, dict) else str(error_info),
-    )
+    try:
+        update_agent_status(_get_table(), itinerary_id, agent_name, "fallback")
+    except Exception:
+        logger.exception("Could not record fallback status")
 
-    table = _get_table()
-    _update_agent_status(table, itinerary_id, agent_name, "fallback")
-
-    # --- Attempt 1: Serve cached data from S3 ---
-    cached_data = _try_cached_data(agent_name, trip_request)
-    if cached_data is not None:
-        logger.info("Serving cached fallback data for agent=%s", agent_name)
-        return {
-            "agent": agent_name,
-            "is_fallback": True,
-            "fallback_source": "stale_data",
-            "notice": {
-                "section": agent_name,
-                "message": (
-                    f"Data from {agent_name.replace('_', ' ').title()} "
-                    f"is based on cached information and may not reflect "
-                    f"the latest availability."
-                ),
-                "type": "stale_data",
-            },
-            "data": cached_data,
-        }
-
-    # --- Attempt 2: Generate best-effort output with Nova Lite ---
-    logger.info("No cached data — generating best-effort output for agent=%s", agent_name)
+    label = agent_name.replace("_", " ").title()
     try:
         generated = _generate_with_nova_lite(agent_name, trip_request)
+        generated.pop("agent", None)
+        generated.pop("is_fallback", None)
         return {
             "agent": agent_name,
             "is_fallback": True,
             "fallback_source": "best_effort",
-            "notice": {
-                "section": agent_name,
-                "message": (
-                    f"Data from {agent_name.replace('_', ' ').title()} "
-                    f"was generated using a lightweight model and may be "
-                    f"less detailed than usual."
-                ),
-                "type": "best_effort",
-            },
+            "notice": _notice(agent_name, f"{label} could not reach live data, so this section uses rough estimates."),
             **generated,
         }
     except Exception:
@@ -303,12 +169,5 @@ def handler(event, context):
             "agent": agent_name,
             "is_fallback": True,
             "fallback_source": "best_effort",
-            "notice": {
-                "section": agent_name,
-                "message": (
-                    f"Data from {agent_name.replace('_', ' ').title()} "
-                    f"could not be generated. This section is incomplete."
-                ),
-                "type": "best_effort",
-            },
+            "notice": _notice(agent_name, f"{label} could not be generated. This section is incomplete."),
         }

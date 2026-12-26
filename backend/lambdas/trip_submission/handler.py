@@ -16,7 +16,7 @@ Environment variables:
 import json
 import os
 import uuid
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
 
 import boto3
 
@@ -42,6 +42,29 @@ def _get_state_machine_arn() -> str:
 # ---------------------------------------------------------------------------
 
 _MAX_QUERY_LENGTH = 2000
+_MAX_SOURCE_LENGTH = 80
+_MAX_TRAVELERS = 20
+_MAX_TRIP_DAYS = 21
+_MAX_DAYS_AHEAD = 365
+
+
+def _validate_date_range(start: str, end: str) -> list[str]:
+    """Validate ISO dates, ordering, trip length and that the trip is upcoming."""
+    try:
+        start_d, end_d = date.fromisoformat(str(start)), date.fromisoformat(str(end))
+    except ValueError:
+        return ["'dates' must be in YYYY-MM-DD format"]
+    errors: list[str] = []
+    today = datetime.now(timezone.utc).date()
+    if end_d < start_d:
+        errors.append("'dates.end' must not be before 'dates.start'")
+    elif (end_d - start_d).days + 1 > _MAX_TRIP_DAYS:
+        errors.append(f"Trips can be at most {_MAX_TRIP_DAYS} days long")
+    if start_d < today - timedelta(days=1):
+        errors.append("'dates.start' must not be in the past")
+    elif start_d > today + timedelta(days=_MAX_DAYS_AHEAD):
+        errors.append(f"'dates.start' must be within the next {_MAX_DAYS_AHEAD} days")
+    return errors
 
 
 def validate_trip_request(body: dict) -> list[str]:
@@ -70,6 +93,23 @@ def validate_trip_request(body: dict) -> list[str]:
             f"(received {len(query)})"
         )
 
+    # --- source city ---
+    source = body.get("source")
+    if source is None or (isinstance(source, str) and source.strip() == ""):
+        errors.append("'source' (starting city) is required")
+    elif not isinstance(source, str):
+        errors.append("'source' must be a string")
+    elif len(source.strip()) > _MAX_SOURCE_LENGTH:
+        errors.append(f"'source' must be at most {_MAX_SOURCE_LENGTH} characters")
+
+    # --- travelers ---
+    travelers = body.get("travelers")
+    if travelers is not None:
+        if isinstance(travelers, bool) or not isinstance(travelers, int):
+            errors.append("'travelers' must be a whole number")
+        elif not 1 <= travelers <= _MAX_TRAVELERS:
+            errors.append(f"'travelers' must be between 1 and {_MAX_TRAVELERS}")
+
     # --- dates ---
     dates = body.get("dates")
     if dates is None or not isinstance(dates, dict):
@@ -80,6 +120,8 @@ def validate_trip_request(body: dict) -> list[str]:
             errors.append("'dates.start' is required")
         if not dates.get("end"):
             errors.append("'dates.end' is required")
+        if dates.get("start") and dates.get("end"):
+            errors.extend(_validate_date_range(dates["start"], dates["end"]))
 
     # --- budget ---
     budget = body.get("budget")
@@ -132,9 +174,11 @@ def handler(event, context):
 
     # Build the trip request record stored alongside the itinerary
     trip_request = {
-        "query": body["query"],
-        "dates": body["dates"],
+        "query": body["query"].strip(),
+        "source": body["source"].strip(),
+        "dates": {"start": body["dates"]["start"], "end": body["dates"]["end"]},
         "budget": body["budget"],
+        "travelers": body.get("travelers") or 1,
     }
     if body.get("preferences"):
         trip_request["preferences"] = body["preferences"]

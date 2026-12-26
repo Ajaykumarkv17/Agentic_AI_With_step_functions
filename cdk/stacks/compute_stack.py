@@ -31,6 +31,10 @@ _ASSET_EXCLUDES = [
     ".kiro",
     "*.png",
     "*.md",
+    "*.zip",
+    ".scratch",
+    ".worktrees",
+    "node_modules",
 ]
 
 
@@ -42,12 +46,10 @@ class ComputeStackProps:
         itinerary_table: dynamodb.ITable,
         circuit_breaker_table: dynamodb.ITable,
         artifact_bucket: s3.IBucket,
-        mock_api_url: str = "",
     ) -> None:
         self.itinerary_table = itinerary_table
         self.circuit_breaker_table = circuit_breaker_table
         self.artifact_bucket = artifact_bucket
-        self.mock_api_url = mock_api_url
 
 
 class ComputeStack(Stack):
@@ -73,32 +75,43 @@ class ComputeStack(Stack):
             "ITINERARY_TABLE_NAME": self._props.itinerary_table.table_name,
             "CIRCUIT_BREAKER_TABLE_NAME": self._props.circuit_breaker_table.table_name,
             "ARTIFACT_BUCKET_NAME": self._props.artifact_bucket.bucket_name,
-            "MOCK_API_URL": self._props.mock_api_url,
         }
 
         # -----------------------------------------------------------------
-        # Agent Lambda functions (60s timeout each)
+        # Trip Resolver (30s): picks the base destination from the request
+        # -----------------------------------------------------------------
+        self.trip_resolver_fn = self._create_agent_function(
+            "TripResolverFunction",
+            handler="backend.lambdas.trip_resolver.handler.handler",
+            description="Resolves the free-text request into one base destination",
+            timeout=Duration.seconds(30),
+            environment=common_env,
+        )
+
+        # -----------------------------------------------------------------
+        # Agent Lambda functions. The research agents run several web-grounded
+        # searches in parallel, so they get a longer timeout than before.
         # -----------------------------------------------------------------
         self.destination_researcher_fn = self._create_agent_function(
             "DestinationResearcherFunction",
             handler="backend.lambdas.destination_researcher.handler.handler",
-            description="Destination Researcher agent",
-            timeout=Duration.seconds(60),
+            description="Destination Researcher agent (real trains, flights, buses, stays)",
+            timeout=Duration.seconds(120),
             environment=common_env,
         )
 
         self.budget_optimizer_fn = self._create_agent_function(
             "BudgetOptimizerFunction",
             handler="backend.lambdas.budget_optimizer.handler.handler",
-            description="Budget Optimizer agent",
-            timeout=Duration.seconds(60),
+            description="Budget Optimizer agent (prices real fares and stays)",
+            timeout=Duration.seconds(90),
             environment=common_env,
         )
 
         self.weather_analyzer_fn = self._create_agent_function(
             "WeatherAnalyzerFunction",
             handler="backend.lambdas.weather_analyzer.handler.handler",
-            description="Weather Analyzer agent",
+            description="Weather Analyzer agent (Open-Meteo)",
             timeout=Duration.seconds(60),
             environment=common_env,
         )
@@ -106,19 +119,19 @@ class ComputeStack(Stack):
         self.experience_curator_fn = self._create_agent_function(
             "ExperienceCuratorFunction",
             handler="backend.lambdas.experience_curator.handler.handler",
-            description="Experience Curator agent",
-            timeout=Duration.seconds(60),
+            description="Experience Curator agent (real attractions, food, events)",
+            timeout=Duration.seconds(120),
             environment=common_env,
         )
 
         # -----------------------------------------------------------------
-        # Merge Lambda (90s timeout)
+        # Merge Lambda (120s timeout)
         # -----------------------------------------------------------------
         self.merge_fn = self._create_agent_function(
             "MergeResultsFunction",
             handler="backend.lambdas.merge.handler.handler",
             description="Merge agent outputs into a cohesive day-by-day itinerary",
-            timeout=Duration.seconds(90),
+            timeout=Duration.seconds(120),
             environment=common_env,
         )
 
@@ -240,7 +253,26 @@ class ComputeStack(Stack):
             effect=iam.Effect.ALLOW,
         )
 
-        # Agent functions: DynamoDB (both tables), S3, Bedrock
+        # Amazon Nova Web Grounding is a Bedrock system tool with its own permission.
+        grounding_policy = iam.PolicyStatement(
+            actions=["bedrock:InvokeTool"],
+            resources=[
+                Stack.of(self).format_arn(
+                    service="bedrock",
+                    region="",
+                    resource="system-tool",
+                    resource_name="amazon.nova_grounding",
+                    arn_format=ArnFormat.SLASH_RESOURCE_NAME,
+                )
+            ],
+            effect=iam.Effect.ALLOW,
+        )
+
+        # Trip resolver: circuit breaker table + Bedrock
+        cb_table.grant_read_write_data(self.trip_resolver_fn)
+        self.trip_resolver_fn.add_to_role_policy(bedrock_policy)
+
+        # Agent functions: DynamoDB (both tables), S3, Bedrock, web grounding
         for fn in [
             self.destination_researcher_fn,
             self.budget_optimizer_fn,
@@ -251,6 +283,7 @@ class ComputeStack(Stack):
             cb_table.grant_read_write_data(fn)
             bucket.grant_read_write(fn)
             fn.add_to_role_policy(bedrock_policy)
+            fn.add_to_role_policy(grounding_policy)
 
         # Merge: DynamoDB (both tables), S3, Bedrock
         itinerary_table.grant_read_write_data(self.merge_fn)
@@ -258,10 +291,8 @@ class ComputeStack(Stack):
         bucket.grant_read_write(self.merge_fn)
         self.merge_fn.add_to_role_policy(bedrock_policy)
 
-        # Fallback: DynamoDB (itinerary), S3 read, Bedrock
+        # Fallback: DynamoDB (itinerary) and Bedrock (Nova Lite)
         itinerary_table.grant_read_write_data(self.fallback_fn)
-        cb_table.grant_read_data(self.fallback_fn)
-        bucket.grant_read(self.fallback_fn)
         self.fallback_fn.add_to_role_policy(bedrock_policy)
 
         # Trip Submission: DynamoDB write (itinerary), Step Functions start, SSM read

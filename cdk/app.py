@@ -4,18 +4,12 @@
 import aws_cdk as cdk
 from aws_cdk import aws_ssm as ssm
 
-from Agentic_AI_With_step_functions.cdk.stacks.data_stack import DataStack
-from Agentic_AI_With_step_functions.cdk.stacks.compute_stack import ComputeStack, ComputeStackProps
-from Agentic_AI_With_step_functions.cdk.stacks.orchestration_stack import OrchestrationStack, OrchestrationStackProps
-from Agentic_AI_With_step_functions.cdk.stacks.api_stack import ApiStack, ApiStackProps
-from Agentic_AI_With_step_functions.cdk.stacks.mock_api_stack import MockApiStack
+from stacks.data_stack import DataStack
+from stacks.compute_stack import ComputeStack, ComputeStackProps
+from stacks.orchestration_stack import OrchestrationStack, OrchestrationStackProps
+from stacks.api_stack import ApiStack, ApiStackProps
 
 app = cdk.App(outdir="cdk.out")
-
-# Mock external API (deployed first — no dependencies)
-mock_api_stack = MockApiStack(app, "AiTravelConciergeMockApiStack",
-    description="Mock external APIs: trains, flights, hotels, weather, tourism",
-)
 
 data_stack = DataStack(app, "AiTravelConciergeDataStack",
     description="Data layer: DynamoDB tables and S3 artifact store",
@@ -26,13 +20,13 @@ compute_stack = ComputeStack(app, "AiTravelConciergeComputeStack",
         itinerary_table=data_stack.itinerary_table,
         circuit_breaker_table=data_stack.circuit_breaker_table,
         artifact_bucket=data_stack.artifact_bucket,
-        mock_api_url=mock_api_stack.api_url,
     ),
     description="Compute layer: Lambda functions and shared layers",
 )
 
 orchestration_stack = OrchestrationStack(app, "AiTravelConciergeOrchestrationStack",
     orchestration_props=OrchestrationStackProps(
+        trip_resolver_fn=compute_stack.trip_resolver_fn,
         destination_researcher_fn=compute_stack.destination_researcher_fn,
         budget_optimizer_fn=compute_stack.budget_optimizer_fn,
         weather_analyzer_fn=compute_stack.weather_analyzer_fn,

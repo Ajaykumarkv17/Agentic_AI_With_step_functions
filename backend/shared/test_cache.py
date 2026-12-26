@@ -5,7 +5,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from Agentic_AI_With_step_functions.backend.shared.cache import read_cache, write_cache
+from backend.shared.cache import read_cache, write_cache
 
 
 @pytest.fixture(autouse=True)

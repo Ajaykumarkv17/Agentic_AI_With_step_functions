@@ -83,12 +83,22 @@ class ApiStack(Stack):
             model_name="TripRequestModel",
             schema=apigw.JsonSchema(
                 type=apigw.JsonSchemaType.OBJECT,
-                required=["query", "dates", "budget"],
+                required=["query", "source", "dates", "budget"],
                 properties={
                     "query": apigw.JsonSchema(
                         type=apigw.JsonSchemaType.STRING,
                         min_length=1,
                         max_length=2000,
+                    ),
+                    "source": apigw.JsonSchema(
+                        type=apigw.JsonSchemaType.STRING,
+                        min_length=1,
+                        max_length=80,
+                    ),
+                    "travelers": apigw.JsonSchema(
+                        type=apigw.JsonSchemaType.INTEGER,
+                        minimum=1,
+                        maximum=20,
                     ),
                     "dates": apigw.JsonSchema(
                         type=apigw.JsonSchemaType.OBJECT,

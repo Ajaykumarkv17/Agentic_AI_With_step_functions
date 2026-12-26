@@ -1,8 +1,13 @@
 """Weather Analyzer Agent Lambda handler.
 
-Retrieves weather forecasts from the IMD API (or equivalent) and uses
-Amazon Bedrock to interpret weather data and generate seasonal advisories
-for Indian travel destinations.
+Uses REAL weather data from Open-Meteo:
+
+* dates within the 16-day forecast window get the actual forecast,
+* later dates get the average of the same dates in the previous three years,
+  labelled ``historical_average`` so the UI never presents it as a forecast.
+
+If Open-Meteo is unreachable, typical monthly weather is researched on the
+web instead and the output is flagged ``is_fallback``.
 
 Runtime: Python 3.12
 Trigger: Step Functions parallel branch
@@ -11,234 +16,198 @@ Timeout: 60 seconds
 Environment variables:
     ITINERARY_TABLE_NAME: DynamoDB ItineraryStore table name.
     CIRCUIT_BREAKER_TABLE_NAME: DynamoDB CircuitBreakerTable name.
-    ARTIFACT_BUCKET_NAME: S3 ArtifactStore bucket name.
+    ARTIFACT_BUCKET_NAME: S3 bucket used for caching.
 """
 
-import json
 import logging
-import os
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, timedelta
 
-import boto3
-
-from Agentic_AI_With_step_functions.backend.shared.bedrock_client import BedrockClient
-from Agentic_AI_With_step_functions.backend.shared.circuit_breaker import CircuitBreaker
-from Agentic_AI_With_step_functions.backend.shared.api_client import ApiClient
-from Agentic_AI_With_step_functions.backend.shared.prompts import build_system_prompt, build_user_message
-from Agentic_AI_With_step_functions.backend.lambdas.weather_analyzer.prompts import (
-    AGENT_NAME,
-    AGENT_ROLE,
-    AGENT_INSTRUCTIONS,
+from backend.shared import open_meteo, research
+from backend.shared.agent_runtime import (
+    get_cb_table,
+    get_table,
+    make_grounded_search,
+    research_notice,
+    update_agent_status,
 )
+from backend.shared.api_client import ApiClient
+from backend.shared.circuit_breaker import CircuitBreaker
+from backend.shared.trip_context import TripContext
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
 AGENT_KEY = "weather_analyzer"
+OPEN_METEO_SOURCE = {"url": "https://open-meteo.com", "domain": "open-meteo.com"}
 
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-
-def _get_table():
-    """Return a boto3 DynamoDB Table resource for the ItineraryStore."""
-    dynamodb = boto3.resource("dynamodb")
-    return dynamodb.Table(os.environ["ITINERARY_TABLE_NAME"])
-
-
-def _get_cb_table():
-    """Return a boto3 DynamoDB Table resource for the CircuitBreakerTable."""
-    dynamodb = boto3.resource("dynamodb")
-    return dynamodb.Table(os.environ["CIRCUIT_BREAKER_TABLE_NAME"])
-
-
-def _update_agent_status(table, itinerary_id: str, status: str) -> None:
-    """Update this agent's status in the ItineraryStore.
-
-    Args:
-        table: DynamoDB Table resource.
-        itinerary_id: The itinerary identifier.
-        status: New status value (e.g. "running", "completed", "failed").
-    """
-    now_iso = datetime.now(timezone.utc).isoformat()
-    table.update_item(
-        Key={"itinerary_id": itinerary_id},
-        UpdateExpression=(
-            "SET agents_status.#agent = :status, updated_at = :now"
-        ),
-        ExpressionAttributeNames={"#agent": AGENT_KEY},
-        ExpressionAttributeValues={":status": status, ":now": now_iso},
-    )
+HEAVY_RAIN_PCT = 60
+HEAVY_RAIN_MM = 10
+HOT_C = 36
+COLD_C = 12
 
 
 def _compute_monsoon_warning(start_date: str, end_date: str) -> bool:
-    """Check if any date in the travel range falls within monsoon season.
-
-    Monsoon season is defined as June 1 through September 30 (months 6-9).
-
-    Args:
-        start_date: ISO8601 date string (YYYY-MM-DD) for trip start.
-        end_date: ISO8601 date string (YYYY-MM-DD) for trip end.
-
-    Returns:
-        True if any date in [start_date, end_date] falls in June-September.
-    """
-    start = date.fromisoformat(start_date)
-    end = date.fromisoformat(end_date)
-
+    """True if any travel date falls between 1 June and 30 September."""
+    start, end = date.fromisoformat(start_date), date.fromisoformat(end_date)
     current = start
     while current <= end:
         if 6 <= current.month <= 9:
             return True
         current += timedelta(days=1)
-
     return False
 
 
-def _query_external_apis(api_clients: dict, trip_request: dict) -> dict:
-    """Query the IMD weather API for forecast data.
-
-    Uses a circuit-breaker-wrapped API client for the Indian
-    Meteorological Department (IMD) API.
+def build_advisories(days: list[dict]) -> tuple[list[str], list[str]]:
+    """Derive advisories and packing suggestions from daily weather.
 
     Args:
-        api_clients: Dict mapping service name to ApiClient instance.
-        trip_request: The original trip request dict.
+        days: Daily forecast entries.
 
     Returns:
-        Dict with key ``weather`` containing the API response data
-        (or fallback data).
+        Tuple ``(advisories, packing_suggestions)``.
     """
-    dates = trip_request.get("dates", {})
-    cache_suffix = f"{dates.get('start', '')}_{dates.get('end', '')}"
+    advisories: list[str] = []
+    packing: list[str] = []
+    if not days:
+        return advisories, packing
 
-    results: dict = {}
+    wet = [d for d in days if (d["precipitation_pct"] or 0) >= HEAVY_RAIN_PCT or (d["precipitation_mm"] or 0) >= HEAVY_RAIN_MM]
+    if wet:
+        dates = ", ".join(d["date"][5:] for d in wet[:4])
+        advisories.append(f"Rain is likely on {dates} (MM-DD). Keep indoor options ready for those days.")
+        packing += ["Compact umbrella or rain jacket", "Quick-dry footwear"]
+    elif any((d["precipitation_pct"] or 0) >= 30 for d in days):
+        packing.append("Light rain jacket or umbrella")
 
-    imd_client = api_clients.get("imd")
-    if imd_client:
-        results["weather"] = imd_client.get_json(
-            url=os.environ.get("MOCK_API_URL", "").rstrip("/") + "/weather/forecast",
-            cache_key=f"weather_{cache_suffix}",
-            timeout=10,
-            fallback_fn=lambda: {"forecasts": [], "_generated": True},
-        )
+    hottest = max((d["temp_max_c"] or 0) for d in days)
+    coldest = min((d["temp_min_c"] if d["temp_min_c"] is not None else 99) for d in days)
+    if hottest >= HOT_C:
+        advisories.append(f"Daytime highs reach about {hottest:.0f}\u00b0C. Plan outdoor sightseeing before 11 am or after 4 pm and drink plenty of water.")
+        packing += ["Sunscreen and sunglasses", "Light cotton clothing", "Reusable water bottle"]
+    elif hottest >= 30:
+        packing += ["Light breathable clothing", "Sunscreen"]
+    if coldest <= COLD_C:
+        advisories.append(f"Nights drop to about {coldest:.0f}\u00b0C. Carry warm layers.")
+        packing += ["Warm jacket", "Thermal innerwear"]
+    elif coldest <= 18:
+        packing.append("A light jacket or sweater for evenings")
 
-    return results
+    seen: set[str] = set()
+    return advisories, [p for p in packing if not (p in seen or seen.add(p))]
 
 
-def _parse_llm_response(response: dict) -> dict:
-    """Extract and parse the JSON body from a Bedrock Converse response.
+def _fetcher(api_client: ApiClient):
+    def fetch(url: str, cache_key: str) -> dict:
+        return api_client.get_json(url=url, cache_key=cache_key, timeout=10)
+    return fetch
+
+
+def _typical_days(ctx: TripContext, climate: dict) -> list[dict]:
+    """Expand a typical-month answer into one entry per day."""
+    return [
+        {
+            "date": (ctx.start + timedelta(days=i)).isoformat(),
+            "temp_min_c": climate["temp_min_c"],
+            "temp_max_c": climate["temp_max_c"],
+            "precipitation_pct": climate["rain_chance_pct"],
+            "precipitation_mm": None,
+            "wind_kmh": None,
+            "conditions": climate["conditions"] or "Typical seasonal weather",
+            "basis": "typical_month",
+        }
+        for i in range(ctx.num_days)
+    ]
+
+
+def analyze_weather(ctx: TripContext, fetch, gs=None) -> dict:
+    """Build the WeatherOutput for a trip.
 
     Args:
-        response: Raw Bedrock Converse API response dict.
+        ctx: Trip context.
+        fetch: Callable ``(url, cache_key) -> dict`` for Open-Meteo requests.
+        gs: Optional grounded search client for the fallback path.
 
     Returns:
-        Parsed dict matching the WeatherOutput schema.
-
-    Raises:
-        ValueError: If the response cannot be parsed as JSON.
+        WeatherOutput dict.
     """
+    notices: list[dict] = []
+    is_fallback = False
+    location = None
+    sources = [OPEN_METEO_SOURCE]
     try:
-        content_blocks = response["output"]["message"]["content"]
-        text = content_blocks[0]["text"]
-        return json.loads(text)
-    except (KeyError, IndexError, json.JSONDecodeError) as exc:
-        raise ValueError(f"Failed to parse LLM response: {exc}") from exc
+        location = open_meteo.geocode(ctx.destination, fetch, ctx.destination_state or None)
+        if location is None and gs is not None:
+            # Open-Meteo does not know every spelling (Virudhunagar vs Virudunagar); ask the web.
+            coords = research.research_coordinates(gs, ctx)["data"]
+            if coords["latitude"] is not None:
+                location = {
+                    "name": coords["name"] or ctx.destination, "state": ctx.destination_state or None,
+                    "latitude": coords["latitude"], "longitude": coords["longitude"], "timezone": "Asia/Kolkata",
+                }
+        if location is None:
+            raise LookupError(f"Could not geocode {ctx.destination}")
+        days = open_meteo.daily_weather(location["latitude"], location["longitude"], ctx.start, ctx.end, fetch)
+        if not days:
+            raise LookupError("Open-Meteo returned no daily data")
+    except Exception as exc:
+        logger.warning("Open-Meteo path failed (%s); researching typical climate", exc)
+        if gs is None:
+            raise
+        climate = research.research_climate(gs, ctx)
+        days = _typical_days(ctx, climate["data"])
+        sources = climate["sources"]
+        is_fallback = True
+        notices.append(research_notice(AGENT_KEY, "Live forecast data was unavailable; typical weather for the month is shown."))
 
+    bases = {d["basis"] for d in days}
+    data_basis = bases.pop() if len(bases) == 1 else "mixed"
+    if "historical_average" in {d["basis"] for d in days}:
+        notices.append(research_notice(
+            AGENT_KEY,
+            "Your dates are beyond the 16-day forecast window, so weather shows the average of the same dates in the past three years.",
+        ))
 
-# ---------------------------------------------------------------------------
-# Lambda entry point
-# ---------------------------------------------------------------------------
+    for d in days:
+        d["destination"] = ctx.destination
+    advisories, packing = build_advisories(days)
+    rainy_share = sum(1 for d in days if (d["precipitation_pct"] or 0) >= HEAVY_RAIN_PCT) / len(days)
+
+    return {
+        "agent": AGENT_KEY,
+        "is_fallback": is_fallback,
+        "location": location,
+        "data_basis": data_basis,
+        "daily_forecasts": days,
+        "advisories": advisories,
+        "packing_suggestions": packing,
+        "monsoon_warning": _compute_monsoon_warning(ctx.start.isoformat(), ctx.end.isoformat()) or rainy_share >= 0.5,
+        "notices": notices,
+        "sources": sources,
+    }
 
 
 def handler(event, context):
     """Lambda entry point invoked by Step Functions.
 
-    Expects ``event`` to contain ``itinerary_id`` and ``trip_request``.
-
-    Steps:
-        1. Parse input from Step Functions.
-        2. Update agent status to "running".
-        3. Query IMD weather API through circuit breaker.
-        4. Call Bedrock to interpret weather data and generate advisories.
-        5. Compute monsoon_warning in Python (true if any travel date
-           falls in June-September).
-        6. Update agent status to "completed" (or "failed" on error).
-        7. Return WeatherOutput dict.
-
     Args:
-        event: Step Functions task input dict.
+        event: ``{"itinerary_id": ..., "trip_request": {...}}``.
         context: Lambda context (unused).
 
     Returns:
         WeatherOutput dict.
     """
     itinerary_id = event["itinerary_id"]
-    trip_request = event["trip_request"]
-
-    table = _get_table()
-    cb_table = _get_cb_table()
-
-    # Mark agent as running
-    _update_agent_status(table, itinerary_id, "running")
+    ctx = TripContext.from_trip_request(event["trip_request"])
+    table = get_table()
+    update_agent_status(table, itinerary_id, AGENT_KEY, "running")
 
     try:
-        # --- Set up circuit-breaker-wrapped API client ---
-        api_clients = {
-            "imd": ApiClient(
-                "imd",
-                CircuitBreaker("imd_api", cb_table),
-            ),
-        }
-
-        # --- Query external weather API ---
-        external_data = _query_external_apis(api_clients, trip_request)
-
-        # --- Build prompt and call Bedrock ---
-        system_prompt = build_system_prompt(
-            agent_name=AGENT_NAME,
-            agent_role=AGENT_ROLE,
-            agent_instructions=AGENT_INSTRUCTIONS,
-        )
-
-        user_text = (
-            f"Trip request: {json.dumps(trip_request)}\n\n"
-            f"Weather API data:\n{json.dumps(external_data)}"
-        )
-        messages = build_user_message(user_text)
-
-        bedrock_cb = CircuitBreaker("bedrock_nova_pro", cb_table)
-        bedrock = BedrockClient(bedrock_cb)
-        response = bedrock.converse(messages, system_prompt)
-
-        # --- Parse and validate output ---
-        output = _parse_llm_response(response)
-        output["agent"] = AGENT_KEY
-        output.setdefault("is_fallback", False)
-
-        # --- Compute monsoon_warning in Python (not LLM) ---
-        dates = trip_request.get("dates", {})
-        start_date = dates.get("start", "")
-        end_date = dates.get("end", "")
-        if start_date and end_date:
-            output["monsoon_warning"] = _compute_monsoon_warning(
-                start_date, end_date
-            )
-        else:
-            output["monsoon_warning"] = False
-
-        # Ensure advisories is a list
-        output.setdefault("advisories", [])
-        output.setdefault("daily_forecasts", [])
-
-        # Mark agent as completed
-        _update_agent_status(table, itinerary_id, "completed")
-
+        cb_table = get_cb_table()
+        client = ApiClient("openmeteo", CircuitBreaker("open_meteo_api", cb_table))
+        output = analyze_weather(ctx, _fetcher(client), make_grounded_search(cb_table))
+        update_agent_status(table, itinerary_id, AGENT_KEY, "completed")
         return output
-
     except Exception:
         logger.exception("Weather Analyzer agent failed")
-        _update_agent_status(table, itinerary_id, "failed")
+        update_agent_status(table, itinerary_id, AGENT_KEY, "failed")
         raise

@@ -6,10 +6,10 @@ import { WorkflowStatus, AgentStatus } from '@/types';
 import styles from './WorkflowStatus.module.css';
 
 const AGENTS: { key: keyof WorkflowStatus['agents']; label: string; icon: string }[] = [
-  { key: 'destination_researcher', label: 'Destination Research', icon: '🗺' },
-  { key: 'budget_optimizer', label: 'Budget Optimization', icon: '💰' },
-  { key: 'weather_analyzer', label: 'Weather Analysis', icon: '🌤' },
-  { key: 'experience_curator', label: 'Experience Curation', icon: '🎭' },
+  { key: 'destination_researcher', label: 'Live Trains, Flights & Stays', icon: '1' },
+  { key: 'budget_optimizer', label: 'Budget Pricing', icon: '2' },
+  { key: 'weather_analyzer', label: 'Weather Forecast', icon: '3' },
+  { key: 'experience_curator', label: 'Local Experiences', icon: '4' },
 ];
 
 const STATUS_LABEL: Record<AgentStatus, string> = {
@@ -22,7 +22,7 @@ const STATUS_LABEL: Record<AgentStatus, string> = {
 
 interface Props {
   itineraryId: string;
-  onComplete: () => void;
+  onComplete: (finalStatus: 'completed' | 'failed') => void;
 }
 
 export default function WorkflowStatusView({ itineraryId, onComplete }: Props) {
@@ -34,7 +34,7 @@ export default function WorkflowStatusView({ itineraryId, onComplete }: Props) {
       const data = await getWorkflowStatus(itineraryId);
       setStatus(data);
       if (data.status === 'completed' || data.status === 'failed') {
-        onComplete();
+        onComplete(data.status);
       }
       return data.status === 'completed' || data.status === 'failed';
     } catch {
@@ -65,7 +65,7 @@ export default function WorkflowStatusView({ itineraryId, onComplete }: Props) {
     <section className={styles.wrapper}>
       <h2 className={`${styles.heading} animate-in`}>{overallLabel}</h2>
       {status?.status !== 'completed' && status?.status !== 'failed' && (
-        <p className={`${styles.sub} animate-in stagger-1`}>Our AI agents are working in parallel to craft your perfect trip.</p>
+        <p className={`${styles.sub} animate-in stagger-1`}>Our agents are searching the live web for real train, flight and hotel prices, and pulling the actual weather forecast. This usually takes 30 to 60 seconds.</p>
       )}
 
       <div className={styles.grid}>
@@ -98,6 +98,11 @@ export default function WorkflowStatusView({ itineraryId, onComplete }: Props) {
         </div>
       )}
 
+      {status?.status === 'failed' && (
+        <div className="notice" role="alert">
+          We could not plan this trip. Check that the destination is a place in India and that it differs from your starting city, then try again.
+        </div>
+      )}
       {error && <div className="notice">{error}</div>}
     </section>
   );

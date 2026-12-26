@@ -1,354 +1,81 @@
-"""Unit tests for the Experience Curator Agent handler."""
-
-import json
-import os
+"""Tests for the Experience Curator agent."""
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from Agentic_AI_With_step_functions.backend.lambdas.experience_curator.handler import (
-    _parse_llm_response,
-    _validate_experience_types,
+from backend.conftest import FakeGroundedSearch
+from backend.lambdas.experience_curator.handler import (
+    _load_holiday_calendar,
+    curate_experiences,
     filter_holidays_for_dates,
     handler,
 )
 
-
-# ---------------------------------------------------------------------------
-# _parse_llm_response
-# ---------------------------------------------------------------------------
-
-
-class TestParseLlmResponse:
-    def test_parses_valid_response(self):
-        response = {
-            "output": {
-                "message": {
-                    "content": [
-                        {"text": json.dumps({"experiences": []})}
-                    ]
-                }
-            }
-        }
-        result = _parse_llm_response(response)
-        assert result == {"experiences": []}
-
-    def test_raises_on_missing_content(self):
-        with pytest.raises(ValueError, match="Failed to parse"):
-            _parse_llm_response({"output": {"message": {"content": []}}})
-
-    def test_raises_on_invalid_json(self):
-        response = {
-            "output": {
-                "message": {
-                    "content": [{"text": "not json"}]
-                }
-            }
-        }
-        with pytest.raises(ValueError, match="Failed to parse"):
-            _parse_llm_response(response)
+CALENDAR = [
+    {"date": "2026-12-25", "name": "Christmas"},
+    {"date": "2026-12-27", "name": "Local Holiday", "type": "regional", "region": "Tamil Nadu",
+     "travel_impact": {"transport_demand": "high", "closures": ["banks"]}},
+    {"date": "bad-date", "name": "Broken"},
+    {"name": "No date"},
+]
 
 
-# ---------------------------------------------------------------------------
-# filter_holidays_for_dates
-# ---------------------------------------------------------------------------
+class TestHolidayFilter:
+    def test_includes_only_dates_in_range(self):
+        result = filter_holidays_for_dates(CALENDAR, "2026-12-26", "2026-12-28")
+        assert [h["name"] for h in result] == ["Local Holiday"]
+
+    def test_range_is_inclusive(self):
+        assert len(filter_holidays_for_dates(CALENDAR, "2026-12-25", "2026-12-25")) == 1
+
+    def test_invalid_input_returns_empty(self):
+        assert filter_holidays_for_dates(CALENDAR, "", "") == []
+        assert filter_holidays_for_dates(CALENDAR, "nope", "2026-12-28") == []
+
+    def test_bundled_calendar_loads_without_s3(self):
+        calendar = _load_holiday_calendar()
+        assert len(calendar) > 10
+        assert all("date" in h for h in calendar)
 
 
-class TestFilterHolidaysForDates:
-    def test_returns_overlapping_holidays(self):
-        calendar = [
-            {"date": "2025-01-26", "name": "Republic Day", "type": "national"},
-            {"date": "2025-03-14", "name": "Holi", "type": "national"},
-            {"date": "2025-08-15", "name": "Independence Day", "type": "national"},
-        ]
-        result = filter_holidays_for_dates(calendar, "2025-01-01", "2025-02-28")
-        assert len(result) == 1
-        assert result[0]["name"] == "Republic Day"
-
-    def test_returns_empty_for_no_overlap(self):
-        calendar = [
-            {"date": "2025-11-01", "name": "Diwali", "type": "national"},
-        ]
-        result = filter_holidays_for_dates(calendar, "2025-01-01", "2025-02-28")
-        assert result == []
-
-    def test_includes_boundary_dates(self):
-        calendar = [
-            {"date": "2025-03-01", "name": "Start Holiday", "type": "national"},
-            {"date": "2025-03-10", "name": "End Holiday", "type": "national"},
-        ]
-        result = filter_holidays_for_dates(calendar, "2025-03-01", "2025-03-10")
-        assert len(result) == 2
-
-    def test_handles_empty_calendar(self):
-        result = filter_holidays_for_dates([], "2025-01-01", "2025-12-31")
-        assert result == []
-
-    def test_handles_empty_dates(self):
-        calendar = [{"date": "2025-01-26", "name": "Republic Day"}]
-        assert filter_holidays_for_dates(calendar, "", "2025-02-28") == []
-        assert filter_holidays_for_dates(calendar, "2025-01-01", "") == []
-
-    def test_handles_invalid_date_format(self):
-        calendar = [{"date": "2025-01-26", "name": "Republic Day"}]
-        result = filter_holidays_for_dates(calendar, "not-a-date", "2025-02-28")
-        assert result == []
-
-    def test_skips_entries_with_invalid_dates(self):
-        calendar = [
-            {"date": "bad-date", "name": "Bad Entry"},
-            {"date": "2025-01-26", "name": "Republic Day", "type": "national"},
-        ]
-        result = filter_holidays_for_dates(calendar, "2025-01-01", "2025-02-28")
-        assert len(result) == 1
-        assert result[0]["name"] == "Republic Day"
-
-    def test_skips_entries_without_date(self):
-        calendar = [
-            {"name": "No Date Entry"},
-            {"date": "2025-01-26", "name": "Republic Day"},
-        ]
-        result = filter_holidays_for_dates(calendar, "2025-01-01", "2025-02-28")
-        assert len(result) == 1
+def test_output_has_real_experiences_and_events(ctx, fake_gs):
+    with patch("backend.lambdas.experience_curator.handler._load_holiday_calendar", return_value=CALENDAR):
+        out = curate_experiences(fake_gs, ctx)
+    names = [e["name"] for e in out["experiences"]]
+    assert "Andal Temple" in names and "Samayal Mess" in names
+    assert {e["type"] for e in out["experiences"]} <= {"food", "culture", "adventure", "relaxation", "shopping", "sightseeing"}
+    events = {e["name"]: e["source"] for e in out["festival_events"]}
+    assert events == {"Pongal fair": "web", "Local Holiday": "holiday_calendar"}
 
 
-# ---------------------------------------------------------------------------
-# _validate_experience_types
-# ---------------------------------------------------------------------------
+def test_calendar_duplicates_of_web_events_are_not_repeated(ctx, fake_gs):
+    calendar = [{"date": "2026-12-27", "name": "Pongal Fair", "type": "regional"}]
+    with patch("backend.lambdas.experience_curator.handler._load_holiday_calendar", return_value=calendar):
+        out = curate_experiences(fake_gs, ctx)
+    assert [e["name"] for e in out["festival_events"]] == ["Pongal fair"]
 
 
-class TestValidateExperienceTypes:
-    def test_valid_types_unchanged(self):
-        output = {
-            "experiences": [
-                {"name": "Street Food Tour", "type": "food"},
-                {"name": "Temple Visit", "type": "culture"},
-                {"name": "Scuba Diving", "type": "adventure"},
-                {"name": "Spa Day", "type": "relaxation"},
-                {"name": "Market Walk", "type": "shopping"},
-            ]
-        }
-        result = _validate_experience_types(output)
-        types = [e["type"] for e in result["experiences"]]
-        assert types == ["food", "culture", "adventure", "relaxation", "shopping"]
-
-    def test_invalid_type_defaults_to_culture(self):
-        output = {
-            "experiences": [
-                {"name": "Unknown Activity", "type": "sightseeing"},
-            ]
-        }
-        result = _validate_experience_types(output)
-        assert result["experiences"][0]["type"] == "culture"
-
-    def test_missing_type_defaults_to_culture(self):
-        output = {
-            "experiences": [
-                {"name": "No Type Activity"},
-            ]
-        }
-        result = _validate_experience_types(output)
-        assert result["experiences"][0]["type"] == "culture"
-
-    def test_empty_experiences(self):
-        output = {"experiences": []}
-        result = _validate_experience_types(output)
-        assert result["experiences"] == []
+def test_partial_failure_keeps_other_results(ctx):
+    with patch("backend.lambdas.experience_curator.handler._load_holiday_calendar", return_value=[]):
+        out = curate_experiences(FakeGroundedSearch(fail={"food", "events"}), ctx)
+    assert out["experiences"] and all(e["type"] != "food" for e in out["experiences"])
+    assert set(out["data_gaps"]) == {"food", "events"}
 
 
-# ---------------------------------------------------------------------------
-# handler (integration-style with mocks)
-# ---------------------------------------------------------------------------
-
-
-@pytest.fixture(autouse=True)
-def _env_vars(monkeypatch):
-    monkeypatch.setenv("ITINERARY_TABLE_NAME", "test-itinerary-table")
-    monkeypatch.setenv("CIRCUIT_BREAKER_TABLE_NAME", "test-cb-table")
-    monkeypatch.setenv("ARTIFACT_BUCKET_NAME", "test-bucket")
-
-
-class TestHandler:
-    @patch("backend.lambdas.experience_curator.handler.BedrockClient")
-    @patch("backend.lambdas.experience_curator.handler.ApiClient")
-    @patch("backend.lambdas.experience_curator.handler.CircuitBreaker")
-    @patch("backend.lambdas.experience_curator.handler._load_holiday_calendar")
-    @patch("backend.lambdas.experience_curator.handler.boto3")
-    def test_successful_execution(
-        self, mock_boto3, mock_load_cal, mock_cb_cls, mock_api_cls, mock_bedrock_cls
-    ):
-        # Mock DynamoDB table
-        mock_table = MagicMock()
-        mock_resource = MagicMock()
-        mock_resource.Table.return_value = mock_table
-        mock_boto3.resource.return_value = mock_resource
-
-        # Mock holiday calendar with one overlapping holiday
-        mock_load_cal.return_value = [
-            {
-                "date": "2025-01-26",
-                "name": "Republic Day",
-                "type": "national",
-                "travel_impact": {
-                    "transport_demand": "high",
-                    "price_impact": "elevated",
-                    "closures": ["government offices"],
-                },
-            },
-        ]
-
-        # Mock ApiClient
-        mock_api_instance = MagicMock()
-        mock_api_instance.get_json.return_value = {"experiences": []}
-        mock_api_cls.return_value = mock_api_instance
-
-        # Mock Bedrock response
-        llm_output = {
-            "agent": "experience_curator",
-            "is_fallback": False,
-            "experiences": [
-                {
-                    "name": "Republic Day Parade Viewing",
-                    "type": "culture",
-                    "description": "Watch the grand parade at Rajpath",
-                    "estimated_cost_inr": 0,
-                    "location": "New Delhi",
-                },
-                {
-                    "name": "Street Food Tour",
-                    "type": "food",
-                    "description": "Explore Chandni Chowk street food",
-                    "estimated_cost_inr": 500,
-                    "location": "Old Delhi",
-                },
-            ],
-            "festival_events": [
-                {
-                    "name": "Republic Day",
-                    "date": "2025-01-26",
-                    "description": "National celebration with parade",
-                    "location": "New Delhi",
-                },
-            ],
-        }
-        mock_bedrock = MagicMock()
-        mock_bedrock.converse.return_value = {
-            "output": {
-                "message": {
-                    "content": [{"text": json.dumps(llm_output)}]
-                }
-            }
-        }
-        mock_bedrock_cls.return_value = mock_bedrock
-
-        event = {
-            "itinerary_id": "test-123",
-            "trip_request": {
-                "query": "Cultural trip to Delhi",
-                "dates": {"start": "2025-01-24", "end": "2025-01-28"},
-                "budget": 30000,
-            },
-        }
-
-        result = handler(event, None)
-
-        assert result["agent"] == "experience_curator"
-        assert result["is_fallback"] is False
-        assert len(result["experiences"]) == 2
-        assert len(result["festival_events"]) == 1
-        # All experience types should be valid
-        for exp in result["experiences"]:
-            assert exp["type"] in {"food", "culture", "adventure", "relaxation", "shopping"}
-
-        # Agent status should have been updated twice: running + completed
-        assert mock_table.update_item.call_count == 2
-
-    @patch("backend.lambdas.experience_curator.handler.BedrockClient")
-    @patch("backend.lambdas.experience_curator.handler.ApiClient")
-    @patch("backend.lambdas.experience_curator.handler.CircuitBreaker")
-    @patch("backend.lambdas.experience_curator.handler._load_holiday_calendar")
-    @patch("backend.lambdas.experience_curator.handler.boto3")
-    def test_failure_updates_status_to_failed(
-        self, mock_boto3, mock_load_cal, mock_cb_cls, mock_api_cls, mock_bedrock_cls
-    ):
-        mock_table = MagicMock()
-        mock_resource = MagicMock()
-        mock_resource.Table.return_value = mock_table
-        mock_boto3.resource.return_value = mock_resource
-
-        mock_load_cal.return_value = []
-
-        mock_api_instance = MagicMock()
-        mock_api_instance.get_json.side_effect = RuntimeError("API down")
-        mock_api_cls.return_value = mock_api_instance
-
-        event = {
-            "itinerary_id": "test-456",
-            "trip_request": {
-                "query": "Beach trip to Goa",
-                "dates": {"start": "2025-03-01", "end": "2025-03-05"},
-                "budget": 40000,
-            },
-        }
-
+def test_total_failure_raises(ctx):
+    with patch("backend.lambdas.experience_curator.handler._load_holiday_calendar", return_value=[]):
         with pytest.raises(RuntimeError):
-            handler(event, None)
+            curate_experiences(FakeGroundedSearch(fail={"attractions", "food", "events"}), ctx)
 
-        # Should have updated status to "running" then "failed"
-        assert mock_table.update_item.call_count == 2
 
-    @patch("backend.lambdas.experience_curator.handler.BedrockClient")
-    @patch("backend.lambdas.experience_curator.handler.ApiClient")
-    @patch("backend.lambdas.experience_curator.handler.CircuitBreaker")
-    @patch("backend.lambdas.experience_curator.handler._load_holiday_calendar")
-    @patch("backend.lambdas.experience_curator.handler.boto3")
-    def test_no_holidays_still_works(
-        self, mock_boto3, mock_load_cal, mock_cb_cls, mock_api_cls, mock_bedrock_cls
-    ):
-        mock_table = MagicMock()
-        mock_resource = MagicMock()
-        mock_resource.Table.return_value = mock_table
-        mock_boto3.resource.return_value = mock_resource
-
-        mock_load_cal.return_value = []
-
-        mock_api_instance = MagicMock()
-        mock_api_instance.get_json.return_value = {"experiences": []}
-        mock_api_cls.return_value = mock_api_instance
-
-        llm_output = {
-            "experiences": [
-                {
-                    "name": "Beach Relaxation",
-                    "type": "relaxation",
-                    "description": "Relax on the beach",
-                    "estimated_cost_inr": 0,
-                    "location": "Goa",
-                },
-            ],
-            "festival_events": [],
-        }
-        mock_bedrock = MagicMock()
-        mock_bedrock.converse.return_value = {
-            "output": {
-                "message": {
-                    "content": [{"text": json.dumps(llm_output)}]
-                }
-            }
-        }
-        mock_bedrock_cls.return_value = mock_bedrock
-
-        event = {
-            "itinerary_id": "test-789",
-            "trip_request": {
-                "query": "Relaxing beach trip",
-                "dates": {"start": "2025-06-01", "end": "2025-06-05"},
-                "budget": 25000,
-            },
-        }
-
-        result = handler(event, None)
-
-        assert result["agent"] == "experience_curator"
-        assert result["festival_events"] == []
-        assert len(result["experiences"]) == 1
+@patch("backend.lambdas.experience_curator.handler.make_grounded_search")
+@patch("backend.lambdas.experience_curator.handler.get_cb_table")
+@patch("backend.lambdas.experience_curator.handler.get_table")
+def test_handler_tracks_status(get_table, _cb, make_gs, trip_request, fake_gs):
+    table = MagicMock()
+    get_table.return_value = table
+    make_gs.return_value = fake_gs
+    out = handler({"itinerary_id": "id-1", "trip_request": trip_request}, None)
+    statuses = [c.kwargs["ExpressionAttributeValues"][":status"] for c in table.update_item.call_args_list]
+    assert statuses == ["running", "completed"]
+    assert out["agent"] == "experience_curator"

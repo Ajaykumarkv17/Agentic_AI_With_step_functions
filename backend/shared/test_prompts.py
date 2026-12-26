@@ -1,6 +1,6 @@
 """Unit tests for the prompt template helpers."""
 
-from Agentic_AI_With_step_functions.backend.shared.prompts import build_system_prompt, build_user_message
+from backend.shared.prompts import build_system_prompt, build_user_message
 
 
 class TestBuildSystemPrompt:

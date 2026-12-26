@@ -5,8 +5,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from Agentic_AI_With_step_functions.backend.shared.api_client import ApiClient
-from Agentic_AI_With_step_functions.backend.shared.circuit_breaker import CircuitOpenError
+from backend.shared.api_client import ApiClient
+from backend.shared.circuit_breaker import CircuitOpenError
 
 
 @pytest.fixture(autouse=True)

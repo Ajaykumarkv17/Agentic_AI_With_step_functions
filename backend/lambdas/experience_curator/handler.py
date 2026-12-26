@@ -1,340 +1,174 @@
 """Experience Curator Agent Lambda handler.
 
-Curates local experiences, street food, festivals, and cultural activities
-for Indian travel destinations using Amazon Bedrock and external tourism
-APIs. Cross-references travel dates with the Indian Holiday Calendar to
-include festival events when dates overlap.
+Finds REAL things to do at the destination by searching the live web through
+Amazon Nova Web Grounding:
+
+* attractions with current entry fees, opening hours and best time of day,
+* local dishes and eateries,
+* festivals and events that fall inside the travel dates.
+
+The bundled Indian holiday calendar is cross-checked in Python so national
+and regional holidays are never missed.
 
 Runtime: Python 3.12
 Trigger: Step Functions parallel branch
-Timeout: 60 seconds
+Timeout: 120 seconds
 
 Environment variables:
     ITINERARY_TABLE_NAME: DynamoDB ItineraryStore table name.
     CIRCUIT_BREAKER_TABLE_NAME: DynamoDB CircuitBreakerTable name.
-    ARTIFACT_BUCKET_NAME: S3 ArtifactStore bucket name.
+    ARTIFACT_BUCKET_NAME: S3 bucket used for the research cache.
 """
 
 import json
 import logging
-import os
-from datetime import date, datetime, timezone
+from datetime import date
+from pathlib import Path
 
-import boto3
-
-from Agentic_AI_With_step_functions.backend.shared.bedrock_client import BedrockClient
-from Agentic_AI_With_step_functions.backend.shared.circuit_breaker import CircuitBreaker
-from Agentic_AI_With_step_functions.backend.shared.api_client import ApiClient
-from Agentic_AI_With_step_functions.backend.shared.cache import read_cache
-from Agentic_AI_With_step_functions.backend.shared.prompts import build_system_prompt, build_user_message
-from Agentic_AI_With_step_functions.backend.lambdas.experience_curator.prompts import (
-    AGENT_NAME,
-    AGENT_ROLE,
-    AGENT_INSTRUCTIONS,
+from backend.shared import research
+from backend.shared.agent_runtime import (
+    get_cb_table,
+    get_table,
+    make_grounded_search,
+    research_notice,
+    update_agent_status,
 )
+from backend.shared.trip_context import TripContext
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
 AGENT_KEY = "experience_curator"
-VALID_EXPERIENCE_TYPES = {"food", "culture", "adventure", "relaxation", "shopping"}
-HOLIDAY_CALENDAR_S3_KEY = "reference/indian_holiday_calendar.json"
-
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-
-def _get_table():
-    """Return a boto3 DynamoDB Table resource for the ItineraryStore."""
-    dynamodb = boto3.resource("dynamodb")
-    return dynamodb.Table(os.environ["ITINERARY_TABLE_NAME"])
-
-
-def _get_cb_table():
-    """Return a boto3 DynamoDB Table resource for the CircuitBreakerTable."""
-    dynamodb = boto3.resource("dynamodb")
-    return dynamodb.Table(os.environ["CIRCUIT_BREAKER_TABLE_NAME"])
-
-
-def _update_agent_status(table, itinerary_id: str, status: str) -> None:
-    """Update this agent's status in the ItineraryStore.
-
-    Args:
-        table: DynamoDB Table resource.
-        itinerary_id: The itinerary identifier.
-        status: New status value (e.g. "running", "completed", "failed").
-    """
-    now_iso = datetime.now(timezone.utc).isoformat()
-    table.update_item(
-        Key={"itinerary_id": itinerary_id},
-        UpdateExpression=(
-            "SET agents_status.#agent = :status, updated_at = :now"
-        ),
-        ExpressionAttributeNames={"#agent": AGENT_KEY},
-        ExpressionAttributeValues={":status": status, ":now": now_iso},
-    )
+VALID_EXPERIENCE_TYPES = research.ACTIVITY_TYPES
+HOLIDAY_CALENDAR_PATH = Path(__file__).resolve().parents[2] / "reference" / "indian_holiday_calendar.json"
 
 
 def _load_holiday_calendar() -> list[dict]:
-    """Load the Indian Holiday Calendar JSON from S3 via the cache module.
-
-    Reads from ``reference/indian_holiday_calendar.json`` in the
-    ArtifactStore bucket. Returns an empty list if the file cannot be
-    loaded.
-
-    Returns:
-        List of holiday entry dicts.
-    """
-    bucket = os.environ.get("ARTIFACT_BUCKET_NAME", "")
-    if not bucket:
-        logger.warning("ARTIFACT_BUCKET_NAME not set — skipping holiday calendar")
-        return []
-
+    """Load the holiday calendar bundled with the Lambda package."""
     try:
-        s3 = boto3.client("s3")
-        response = s3.get_object(Bucket=bucket, Key=HOLIDAY_CALENDAR_S3_KEY)
-        body = response["Body"].read().decode("utf-8")
-        calendar = json.loads(body)
-        if isinstance(calendar, list):
-            return calendar
-        # Handle wrapper object with a list inside
-        return calendar.get("holidays", calendar.get("entries", []))
-    except Exception:
-        logger.warning(
-            "Failed to load holiday calendar from s3://%s/%s",
-            bucket,
-            HOLIDAY_CALENDAR_S3_KEY,
-            exc_info=True,
-        )
+        calendar = json.loads(HOLIDAY_CALENDAR_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        logger.warning("Holiday calendar could not be loaded from %s", HOLIDAY_CALENDAR_PATH, exc_info=True)
         return []
+    if isinstance(calendar, list):
+        return calendar
+    return calendar.get("holidays", calendar.get("entries", []))
 
 
-def filter_holidays_for_dates(
-    calendar: list[dict], start_date: str, end_date: str
-) -> list[dict]:
-    """Filter holiday entries whose date falls within [start, end].
+def filter_holidays_for_dates(calendar: list[dict], start_date: str, end_date: str) -> list[dict]:
+    """Return calendar entries whose date lies in ``[start_date, end_date]``.
 
-    This filtering is done in Python code — not by the LLM — to ensure
-    deterministic, correct holiday inclusion.
-
-    Args:
-        calendar: Full list of holiday entry dicts from the calendar JSON.
-        start_date: ISO8601 date string (YYYY-MM-DD) for trip start.
-        end_date: ISO8601 date string (YYYY-MM-DD) for trip end.
-
-    Returns:
-        List of holiday entries that overlap with the travel dates.
+    Done in Python, not by an LLM, so holiday inclusion is deterministic.
     """
     if not start_date or not end_date:
         return []
-
     try:
-        start = date.fromisoformat(start_date)
-        end = date.fromisoformat(end_date)
+        start, end = date.fromisoformat(start_date), date.fromisoformat(end_date)
     except ValueError:
         logger.warning("Invalid date format: start=%s, end=%s", start_date, end_date)
         return []
 
     overlapping = []
     for entry in calendar:
-        entry_date_str = entry.get("date", "")
-        if not entry_date_str:
-            continue
         try:
-            entry_date = date.fromisoformat(entry_date_str)
+            entry_date = date.fromisoformat(entry.get("date", ""))
         except ValueError:
             continue
         if start <= entry_date <= end:
             overlapping.append(entry)
-
     return overlapping
 
 
-def _query_external_apis(api_clients: dict, trip_request: dict) -> dict:
-    """Query external tourism APIs for experience data.
-
-    Uses a circuit-breaker-wrapped API client for tourism board APIs.
-
-    Args:
-        api_clients: Dict mapping service name to ApiClient instance.
-        trip_request: The original trip request dict.
-
-    Returns:
-        Dict with key ``tourism`` containing the API response data
-        (or fallback data).
-    """
-    dates = trip_request.get("dates", {})
-    cache_suffix = f"{dates.get('start', '')}_{dates.get('end', '')}"
-
-    results: dict = {}
-
-    tourism_client = api_clients.get("tourism")
-    if tourism_client:
-        results["tourism"] = tourism_client.get_json(
-            url=os.environ.get("MOCK_API_URL", "").rstrip("/") + "/tourism/experiences",
-            cache_key=f"experiences_{cache_suffix}",
-            timeout=10,
-            fallback_fn=lambda: {"experiences": [], "_generated": True},
-        )
-
-    return results
+def _holiday_events(ctx: TripContext) -> list[dict]:
+    events = []
+    for h in filter_holidays_for_dates(_load_holiday_calendar(), ctx.start.isoformat(), ctx.end.isoformat()):
+        impact = h.get("travel_impact") or {}
+        closures = ", ".join(impact.get("closures") or [])
+        events.append({
+            "name": h.get("name"),
+            "date": h.get("date"),
+            "description": (
+                f"{h.get('type', '').title()} holiday ({h.get('region', 'India')}). "
+                f"Transport demand: {impact.get('transport_demand', 'normal')}."
+                + (f" Possible closures: {closures}." if closures else "")
+            ),
+            "location": h.get("region"),
+            "source": "holiday_calendar",
+        })
+    return events
 
 
-def _parse_llm_response(response: dict) -> dict:
-    """Extract and parse the JSON body from a Bedrock Converse response.
+def curate_experiences(gs, ctx: TripContext) -> dict:
+    """Research attractions, food and events and assemble the output.
 
     Args:
-        response: Raw Bedrock Converse API response dict.
+        gs: A :class:`GroundedSearch` client.
+        ctx: Trip context.
 
     Returns:
-        Parsed dict matching the ExperienceOutput schema.
+        ExperienceOutput dict.
 
     Raises:
-        ValueError: If the response cannot be parsed as JSON.
+        RuntimeError: If no experiences could be found at all.
     """
-    try:
-        content_blocks = response["output"]["message"]["content"]
-        text = content_blocks[0]["text"]
-        return json.loads(text)
-    except (KeyError, IndexError, json.JSONDecodeError) as exc:
-        raise ValueError(f"Failed to parse LLM response: {exc}") from exc
+    results, errors = research.run_parallel({
+        "attractions": lambda: research.research_attractions(gs, ctx),
+        "food": lambda: research.research_food(gs, ctx),
+        "events": lambda: research.research_events(gs, ctx),
+    }, max_workers=3)
 
+    attractions = results.get("attractions", {}).get("data", {}).get("attractions", [])
+    food = results.get("food", {}).get("data", {}).get("food", [])
+    if not attractions and not food:
+        raise RuntimeError(f"Experience research returned no usable data: {errors}")
 
-def _validate_experience_types(output: dict) -> dict:
-    """Ensure all experiences have a valid type from the allowed set.
+    web_events = [{**e, "source": "web"} for e in results.get("events", {}).get("data", {}).get("events", [])]
+    calendar_events = _holiday_events(ctx)
+    known = {(e["name"] or "").lower() for e in web_events}
+    events = web_events + [e for e in calendar_events if (e["name"] or "").lower() not in known]
 
-    Invalid types are replaced with "culture" as a safe default.
+    notices = []
+    if "attractions" in errors:
+        notices.append(research_notice(AGENT_KEY, "Live attraction data could not be retrieved."))
+    if "food" in errors:
+        notices.append(research_notice(AGENT_KEY, "Live local food data could not be retrieved."))
+    if any(not r.get("grounded", True) for r in results.values()):
+        notices.append(research_notice(AGENT_KEY, "Some experiences could not be verified against web sources."))
 
-    Args:
-        output: The parsed ExperienceOutput dict.
-
-    Returns:
-        The same dict with validated experience types.
-    """
-    for exp in output.get("experiences", []):
-        if exp.get("type") not in VALID_EXPERIENCE_TYPES:
-            logger.warning(
-                "Invalid experience type '%s' for '%s' — defaulting to 'culture'",
-                exp.get("type"),
-                exp.get("name"),
-            )
-            exp["type"] = "culture"
-    return output
-
-
-# ---------------------------------------------------------------------------
-# Lambda entry point
-# ---------------------------------------------------------------------------
+    sources = research.merge_sources(*(r["sources"] for r in results.values()))
+    fetched = [r["fetched_at"] for r in results.values() if r.get("fetched_at")]
+    return {
+        "agent": AGENT_KEY,
+        "is_fallback": False,
+        "experiences": attractions + food,
+        "festival_events": events,
+        "notices": notices,
+        "data_gaps": sorted(errors),
+        "sources": sources,
+        "fetched_at": max(fetched) if fetched else None,
+    }
 
 
 def handler(event, context):
     """Lambda entry point invoked by Step Functions.
 
-    Expects ``event`` to contain ``itinerary_id`` and ``trip_request``.
-
-    Steps:
-        1. Parse input from Step Functions.
-        2. Update agent status to "running".
-        3. Load Indian Holiday Calendar from S3.
-        4. Filter holidays that overlap with travel dates [start, end].
-        5. Query tourism APIs through circuit breaker.
-        6. Call Bedrock to generate experience recommendations, passing
-           overlapping holidays as context.
-        7. Validate experience types.
-        8. Prioritize festival-related experiences when travel dates
-           coincide with major festivals.
-        9. Update agent status to "completed" (or "failed" on error).
-       10. Return ExperienceOutput dict.
-
     Args:
-        event: Step Functions task input dict.
+        event: ``{"itinerary_id": ..., "trip_request": {...}}``.
         context: Lambda context (unused).
 
     Returns:
         ExperienceOutput dict.
     """
     itinerary_id = event["itinerary_id"]
-    trip_request = event["trip_request"]
-
-    table = _get_table()
-    cb_table = _get_cb_table()
-
-    # Mark agent as running
-    _update_agent_status(table, itinerary_id, "running")
+    ctx = TripContext.from_trip_request(event["trip_request"])
+    table = get_table()
+    update_agent_status(table, itinerary_id, AGENT_KEY, "running")
 
     try:
-        # --- Load and filter holiday calendar ---
-        calendar = _load_holiday_calendar()
-        dates = trip_request.get("dates", {})
-        start_date = dates.get("start", "")
-        end_date = dates.get("end", "")
-        overlapping_holidays = filter_holidays_for_dates(
-            calendar, start_date, end_date
-        )
-
-        logger.info(
-            "Found %d holidays overlapping with travel dates %s to %s",
-            len(overlapping_holidays),
-            start_date,
-            end_date,
-        )
-
-        # --- Set up circuit-breaker-wrapped API client ---
-        api_clients = {
-            "tourism": ApiClient(
-                "tourism",
-                CircuitBreaker("tourism_api", cb_table),
-            ),
-        }
-
-        # --- Query external tourism APIs ---
-        external_data = _query_external_apis(api_clients, trip_request)
-
-        # --- Build prompt and call Bedrock ---
-        system_prompt = build_system_prompt(
-            agent_name=AGENT_NAME,
-            agent_role=AGENT_ROLE,
-            agent_instructions=AGENT_INSTRUCTIONS,
-        )
-
-        holiday_context = ""
-        if overlapping_holidays:
-            holiday_context = (
-                "\n\nOverlapping Indian holidays/festivals during travel dates:\n"
-                f"{json.dumps(overlapping_holidays, indent=2)}\n"
-                "IMPORTANT: Include festival-specific experiences for these "
-                "holidays and add each to the festival_events list."
-            )
-
-        user_text = (
-            f"Trip request: {json.dumps(trip_request)}\n\n"
-            f"Tourism API data:\n{json.dumps(external_data)}"
-            f"{holiday_context}"
-        )
-        messages = build_user_message(user_text)
-
-        bedrock_cb = CircuitBreaker("bedrock_nova_pro", cb_table)
-        bedrock = BedrockClient(bedrock_cb)
-        response = bedrock.converse(messages, system_prompt)
-
-        # --- Parse and validate output ---
-        output = _parse_llm_response(response)
-        output["agent"] = AGENT_KEY
-        output.setdefault("is_fallback", False)
-        output.setdefault("experiences", [])
-        output.setdefault("festival_events", [])
-
-        # Validate experience types
-        output = _validate_experience_types(output)
-
-        # Mark agent as completed
-        _update_agent_status(table, itinerary_id, "completed")
-
+        output = curate_experiences(make_grounded_search(get_cb_table()), ctx)
+        update_agent_status(table, itinerary_id, AGENT_KEY, "completed")
         return output
-
     except Exception:
         logger.exception("Experience Curator agent failed")
-        _update_agent_status(table, itinerary_id, "failed")
+        update_agent_status(table, itinerary_id, AGENT_KEY, "failed")
         raise

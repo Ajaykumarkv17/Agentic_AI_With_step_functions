@@ -16,8 +16,8 @@ import logging
 import urllib.request
 from typing import Any
 
-from Agentic_AI_With_step_functions.backend.shared.cache import read_cache, write_cache
-from Agentic_AI_With_step_functions.backend.shared.circuit_breaker import CircuitBreaker, CircuitOpenError
+from backend.shared.cache import read_cache, write_cache
+from backend.shared.circuit_breaker import CircuitBreaker, CircuitOpenError
 
 logger = logging.getLogger(__name__)
 

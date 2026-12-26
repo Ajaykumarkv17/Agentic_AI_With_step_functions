@@ -1,194 +1,69 @@
-"""Unit tests for the Destination Researcher Agent handler."""
-
-import json
-import os
+"""Tests for the Destination Researcher agent."""
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from Agentic_AI_With_step_functions.backend.lambdas.destination_researcher.handler import (
-    _ensure_sorted_destinations,
-    _parse_llm_response,
-    handler,
-)
+from backend.conftest import FakeGroundedSearch
+from backend.lambdas.destination_researcher.handler import handler, research_destination
 
 
-# ---------------------------------------------------------------------------
-# _parse_llm_response
-# ---------------------------------------------------------------------------
+def test_output_contains_real_transport_and_stays(ctx, fake_gs):
+    out = research_destination(fake_gs, ctx)
+    assert out["agent"] == "destination_researcher"
+    assert out["is_fallback"] is False
+    assert {o["mode"] for o in out["transport_options"]} == {"train", "flight", "bus", "car"}
+    assert any(o["number"] == "16127" for o in out["transport_options"])
+    assert [s["name"] for s in out["accommodations"]][0] == "Sri Ambal Grand"
+    assert out["origin"]["name"] == "Chennai"
+    assert out["destination"]["name"] == "Virudhunagar"
 
 
-class TestParseLlmResponse:
-    def test_parses_valid_response(self):
-        response = {
-            "output": {
-                "message": {
-                    "content": [
-                        {"text": json.dumps({"destinations": []})}
-                    ]
-                }
-            }
-        }
-        result = _parse_llm_response(response)
-        assert result == {"destinations": []}
-
-    def test_raises_on_missing_content(self):
-        with pytest.raises(ValueError, match="Failed to parse"):
-            _parse_llm_response({"output": {"message": {"content": []}}})
-
-    def test_raises_on_invalid_json(self):
-        response = {
-            "output": {
-                "message": {
-                    "content": [{"text": "not json"}]
-                }
-            }
-        }
-        with pytest.raises(ValueError, match="Failed to parse"):
-            _parse_llm_response(response)
+def test_origin_comes_from_the_trip_not_a_hardcoded_city(trip_request, fake_gs):
+    from backend.shared.trip_context import TripContext
+    trip_request["source"] = "Kochi"
+    trip_request["resolved"]["origin"] = {"name": "Kochi", "state": "Kerala"}
+    research_destination(fake_gs, TripContext.from_trip_request(trip_request))
+    assert set(fake_gs.calls) == {"trains", "flights", "road", "stays"}
 
 
-# ---------------------------------------------------------------------------
-# _ensure_sorted_destinations
-# ---------------------------------------------------------------------------
+def test_sources_are_collected_for_the_ui(ctx, fake_gs):
+    out = research_destination(fake_gs, ctx)
+    assert {s["url"] for s in out["sources"]} == {f"https://example.com/{t}" for t in ("trains", "flights", "road", "stays")}
+    assert out["fetched_at"]
 
 
-class TestEnsureSortedDestinations:
-    def test_sorts_descending_by_relevance(self):
-        output = {
-            "destinations": [
-                {"name": "A", "relevance_score": 0.3},
-                {"name": "B", "relevance_score": 0.9},
-                {"name": "C", "relevance_score": 0.6},
-            ]
-        }
-        result = _ensure_sorted_destinations(output)
-        scores = [d["relevance_score"] for d in result["destinations"]]
-        assert scores == [0.9, 0.6, 0.3]
-
-    def test_handles_empty_destinations(self):
-        output = {"destinations": []}
-        result = _ensure_sorted_destinations(output)
-        assert result["destinations"] == []
-
-    def test_handles_missing_destinations_key(self):
-        output = {}
-        result = _ensure_sorted_destinations(output)
-        assert result["destinations"] == []
-
-    def test_handles_missing_relevance_score(self):
-        output = {
-            "destinations": [
-                {"name": "A"},
-                {"name": "B", "relevance_score": 0.5},
-            ]
-        }
-        result = _ensure_sorted_destinations(output)
-        assert result["destinations"][0]["name"] == "B"
-        assert result["destinations"][1]["name"] == "A"
+def test_partial_failure_still_returns_data_with_notice(ctx):
+    out = research_destination(FakeGroundedSearch(fail={"flights"}), ctx)
+    assert "flights" in out["data_gaps"]
+    assert not any(o["mode"] == "flight" for o in out["transport_options"])
+    assert any("flight" in n["message"] for n in out["notices"])
 
 
-# ---------------------------------------------------------------------------
-# handler (integration-style with mocks)
-# ---------------------------------------------------------------------------
+def test_total_failure_raises_so_step_functions_can_fall_back(ctx):
+    with pytest.raises(RuntimeError):
+        research_destination(FakeGroundedSearch(fail={"trains", "flights", "road", "stays"}), ctx)
 
 
-@pytest.fixture(autouse=True)
-def _env_vars(monkeypatch):
-    monkeypatch.setenv("ITINERARY_TABLE_NAME", "test-itinerary-table")
-    monkeypatch.setenv("CIRCUIT_BREAKER_TABLE_NAME", "test-cb-table")
-    monkeypatch.setenv("ARTIFACT_BUCKET_NAME", "test-bucket")
+@patch("backend.lambdas.destination_researcher.handler.make_grounded_search")
+@patch("backend.lambdas.destination_researcher.handler.get_cb_table")
+@patch("backend.lambdas.destination_researcher.handler.get_table")
+def test_handler_tracks_status(get_table, _cb, make_gs, trip_request, fake_gs):
+    table = MagicMock()
+    get_table.return_value = table
+    make_gs.return_value = fake_gs
+    out = handler({"itinerary_id": "id-1", "trip_request": trip_request}, None)
+    statuses = [c.kwargs["ExpressionAttributeValues"][":status"] for c in table.update_item.call_args_list]
+    assert statuses == ["running", "completed"]
+    assert out["agent"] == "destination_researcher"
 
 
-class TestHandler:
-    @patch("backend.lambdas.destination_researcher.handler.BedrockClient")
-    @patch("backend.lambdas.destination_researcher.handler.ApiClient")
-    @patch("backend.lambdas.destination_researcher.handler.CircuitBreaker")
-    @patch("backend.lambdas.destination_researcher.handler.boto3")
-    def test_successful_execution(
-        self, mock_boto3, mock_cb_cls, mock_api_cls, mock_bedrock_cls
-    ):
-        # Mock DynamoDB table
-        mock_table = MagicMock()
-        mock_resource = MagicMock()
-        mock_resource.Table.return_value = mock_table
-        mock_boto3.resource.return_value = mock_resource
-
-        # Mock ApiClient to return empty data
-        mock_api_instance = MagicMock()
-        mock_api_instance.get_json.return_value = {"routes": []}
-        mock_api_cls.return_value = mock_api_instance
-
-        # Mock Bedrock response
-        llm_output = {
-            "agent": "destination_researcher",
-            "is_fallback": False,
-            "destinations": [
-                {"name": "Goa", "relevance_score": 0.7,
-                 "highlights": ["Beaches"], "travel_tips": ["Pack sunscreen"]},
-                {"name": "Jaipur", "relevance_score": 0.9,
-                 "highlights": ["Forts"], "travel_tips": ["Visit Amber Fort"]},
-            ],
-            "transport_options": [],
-            "accommodations": [],
-        }
-        mock_bedrock = MagicMock()
-        mock_bedrock.converse.return_value = {
-            "output": {
-                "message": {
-                    "content": [{"text": json.dumps(llm_output)}]
-                }
-            }
-        }
-        mock_bedrock_cls.return_value = mock_bedrock
-
-        event = {
-            "itinerary_id": "test-123",
-            "trip_request": {
-                "query": "Beach vacation in India",
-                "dates": {"start": "2025-01-01", "end": "2025-01-07"},
-                "budget": 50000,
-            },
-        }
-
-        result = handler(event, None)
-
-        # Destinations should be sorted descending
-        assert result["destinations"][0]["name"] == "Jaipur"
-        assert result["destinations"][1]["name"] == "Goa"
-        assert result["agent"] == "destination_researcher"
-        assert result["is_fallback"] is False
-
-        # Agent status should have been updated twice: running + completed
-        assert mock_table.update_item.call_count == 2
-
-    @patch("backend.lambdas.destination_researcher.handler.BedrockClient")
-    @patch("backend.lambdas.destination_researcher.handler.ApiClient")
-    @patch("backend.lambdas.destination_researcher.handler.CircuitBreaker")
-    @patch("backend.lambdas.destination_researcher.handler.boto3")
-    def test_failure_updates_status_to_failed(
-        self, mock_boto3, mock_cb_cls, mock_api_cls, mock_bedrock_cls
-    ):
-        mock_table = MagicMock()
-        mock_resource = MagicMock()
-        mock_resource.Table.return_value = mock_table
-        mock_boto3.resource.return_value = mock_resource
-
-        mock_api_instance = MagicMock()
-        mock_api_instance.get_json.side_effect = RuntimeError("API down")
-        mock_api_cls.return_value = mock_api_instance
-
-        event = {
-            "itinerary_id": "test-456",
-            "trip_request": {
-                "query": "Mountain trek",
-                "dates": {"start": "2025-03-01", "end": "2025-03-05"},
-                "budget": 30000,
-            },
-        }
-
-        with pytest.raises(RuntimeError):
-            handler(event, None)
-
-        # Should have updated status to "running" then "failed"
-        assert mock_table.update_item.call_count == 2
+@patch("backend.lambdas.destination_researcher.handler.make_grounded_search")
+@patch("backend.lambdas.destination_researcher.handler.get_cb_table")
+@patch("backend.lambdas.destination_researcher.handler.get_table")
+def test_handler_marks_failed_and_reraises(get_table, _cb, make_gs, trip_request):
+    table = MagicMock()
+    get_table.return_value = table
+    make_gs.return_value = FakeGroundedSearch(fail={"trains", "flights", "road", "stays"})
+    with pytest.raises(RuntimeError):
+        handler({"itinerary_id": "id-1", "trip_request": trip_request}, None)
+    assert table.update_item.call_args.kwargs["ExpressionAttributeValues"][":status"] == "failed"

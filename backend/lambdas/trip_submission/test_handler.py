@@ -1,291 +1,153 @@
 """Unit tests for the Trip Submission Lambda handler."""
-
 import json
 import os
+import uuid
+from datetime import date, timedelta
 from unittest.mock import MagicMock, patch
-from datetime import datetime, timezone
 
-import pytest
-
-from Agentic_AI_With_step_functions.backend.lambdas.trip_submission.handler import (
+from backend.lambdas.trip_submission.handler import (
+    _MAX_QUERY_LENGTH,
+    _MAX_TRAVELERS,
+    _MAX_TRIP_DAYS,
     handler,
     validate_trip_request,
-    _MAX_QUERY_LENGTH,
 )
 
+START = (date.today() + timedelta(days=20)).isoformat()
+END = (date.today() + timedelta(days=24)).isoformat()
 
-# ---------------------------------------------------------------------------
-# validate_trip_request tests
-# ---------------------------------------------------------------------------
+
+def _body(**overrides) -> dict:
+    body = {
+        "query": "Trip to Goa",
+        "source": "Chennai",
+        "dates": {"start": START, "end": END},
+        "budget": 50000,
+    }
+    body.update(overrides)
+    return {k: v for k, v in body.items() if v is not None}
 
 
 class TestValidateTripRequest:
-    """Tests for the validate_trip_request function."""
-
     def test_valid_request_returns_no_errors(self):
-        body = {
-            "query": "Trip to Goa",
-            "dates": {"start": "2025-01-10", "end": "2025-01-15"},
-            "budget": 50000,
-        }
-        assert validate_trip_request(body) == []
+        assert validate_trip_request(_body()) == []
 
-    def test_valid_request_with_preferences(self):
-        body = {
-            "query": "Trip to Kerala",
-            "dates": {"start": "2025-02-01", "end": "2025-02-07"},
-            "budget": 30000,
-            "preferences": ["food", "culture"],
-        }
-        assert validate_trip_request(body) == []
+    def test_valid_request_with_preferences_and_travelers(self):
+        assert validate_trip_request(_body(preferences=["food"], travelers=3)) == []
 
     def test_missing_query(self):
-        body = {
-            "dates": {"start": "2025-01-10", "end": "2025-01-15"},
-            "budget": 50000,
-        }
-        errors = validate_trip_request(body)
-        assert any("'query' is required" in e for e in errors)
+        assert any("'query' is required" in e for e in validate_trip_request(_body(query=None)))
 
-    def test_empty_query(self):
-        body = {
-            "query": "   ",
-            "dates": {"start": "2025-01-10", "end": "2025-01-15"},
-            "budget": 50000,
-        }
-        errors = validate_trip_request(body)
-        assert any("'query' is required" in e for e in errors)
+    def test_blank_query(self):
+        assert any("'query' is required" in e for e in validate_trip_request(_body(query="   ")))
 
     def test_query_exceeds_max_length(self):
-        body = {
-            "query": "x" * (_MAX_QUERY_LENGTH + 1),
-            "dates": {"start": "2025-01-10", "end": "2025-01-15"},
-            "budget": 50000,
-        }
-        errors = validate_trip_request(body)
+        errors = validate_trip_request(_body(query="x" * (_MAX_QUERY_LENGTH + 1)))
         assert any("at most" in e for e in errors)
 
-    def test_query_at_max_length_is_valid(self):
-        body = {
-            "query": "x" * _MAX_QUERY_LENGTH,
-            "dates": {"start": "2025-01-10", "end": "2025-01-15"},
-            "budget": 50000,
-        }
-        assert validate_trip_request(body) == []
+    def test_non_string_query(self):
+        assert any("must be a string" in e for e in validate_trip_request(_body(query=123)))
+
+    def test_missing_source(self):
+        assert any("'source'" in e and "required" in e for e in validate_trip_request(_body(source=None)))
+
+    def test_blank_source(self):
+        assert any("'source'" in e for e in validate_trip_request(_body(source="  ")))
+
+    def test_travelers_out_of_range(self):
+        assert any("'travelers'" in e for e in validate_trip_request(_body(travelers=0)))
+        assert any("'travelers'" in e for e in validate_trip_request(_body(travelers=_MAX_TRAVELERS + 1)))
+        assert any("'travelers'" in e for e in validate_trip_request(_body(travelers="two")))
 
     def test_missing_dates(self):
-        body = {"query": "Trip to Goa", "budget": 50000}
-        errors = validate_trip_request(body)
+        errors = validate_trip_request(_body(dates=None))
         assert any("'dates.start' is required" in e for e in errors)
         assert any("'dates.end' is required" in e for e in errors)
 
-    def test_missing_dates_start(self):
-        body = {
-            "query": "Trip to Goa",
-            "dates": {"end": "2025-01-15"},
-            "budget": 50000,
-        }
-        errors = validate_trip_request(body)
-        assert any("'dates.start' is required" in e for e in errors)
-        assert len(errors) == 1
+    def test_end_before_start(self):
+        errors = validate_trip_request(_body(dates={"start": END, "end": START}))
+        assert any("must not be before" in e for e in errors)
 
-    def test_missing_dates_end(self):
-        body = {
-            "query": "Trip to Goa",
-            "dates": {"start": "2025-01-10"},
-            "budget": 50000,
-        }
-        errors = validate_trip_request(body)
-        assert any("'dates.end' is required" in e for e in errors)
-        assert len(errors) == 1
+    def test_past_start_date_rejected(self):
+        past = (date.today() - timedelta(days=10)).isoformat()
+        errors = validate_trip_request(_body(dates={"start": past, "end": past}))
+        assert any("in the past" in e for e in errors)
 
-    def test_missing_budget(self):
-        body = {
-            "query": "Trip to Goa",
-            "dates": {"start": "2025-01-10", "end": "2025-01-15"},
-        }
-        errors = validate_trip_request(body)
-        assert any("'budget' is required" in e for e in errors)
+    def test_trip_too_long(self):
+        end = (date.today() + timedelta(days=20 + _MAX_TRIP_DAYS)).isoformat()
+        assert any("at most" in e for e in validate_trip_request(_body(dates={"start": START, "end": end})))
 
-    def test_negative_budget(self):
-        body = {
-            "query": "Trip to Goa",
-            "dates": {"start": "2025-01-10", "end": "2025-01-15"},
-            "budget": -100,
-        }
-        errors = validate_trip_request(body)
-        assert any("positive" in e for e in errors)
+    def test_bad_date_format(self):
+        assert any("YYYY-MM-DD" in e for e in validate_trip_request(_body(dates={"start": "26/12/2026", "end": "28/12/2026"})))
 
-    def test_zero_budget(self):
-        body = {
-            "query": "Trip to Goa",
-            "dates": {"start": "2025-01-10", "end": "2025-01-15"},
-            "budget": 0,
-        }
-        errors = validate_trip_request(body)
-        assert any("positive" in e for e in errors)
-
-    def test_non_numeric_budget(self):
-        body = {
-            "query": "Trip to Goa",
-            "dates": {"start": "2025-01-10", "end": "2025-01-15"},
-            "budget": "fifty thousand",
-        }
-        errors = validate_trip_request(body)
-        assert any("must be a number" in e for e in errors)
+    def test_budget_rules(self):
+        assert any("'budget' is required" in e for e in validate_trip_request(_body(budget=None)))
+        assert any("positive" in e for e in validate_trip_request(_body(budget=-1)))
+        assert any("positive" in e for e in validate_trip_request(_body(budget=0)))
+        assert any("must be a number" in e for e in validate_trip_request(_body(budget="lots")))
 
     def test_all_fields_missing(self):
-        errors = validate_trip_request({})
-        assert len(errors) == 4  # query, dates.start, dates.end, budget
-
-    def test_non_string_query(self):
-        body = {
-            "query": 12345,
-            "dates": {"start": "2025-01-10", "end": "2025-01-15"},
-            "budget": 50000,
-        }
-        errors = validate_trip_request(body)
-        assert any("must be a string" in e for e in errors)
-
-
-# ---------------------------------------------------------------------------
-# handler() integration-style tests (mocked AWS services)
-# ---------------------------------------------------------------------------
+        assert len(validate_trip_request({})) == 5  # query, source, dates.start, dates.end, budget
 
 
 class TestHandler:
-    """Tests for the Lambda handler function."""
-
-    def _make_event(self, body: dict | None = None, body_str: str | None = None):
-        """Build a minimal API Gateway proxy event."""
-        return {
-            "body": body_str if body_str is not None else json.dumps(body),
-        }
-
-    @patch.dict(os.environ, {
+    ENV = {
         "ITINERARY_TABLE_NAME": "test-table",
         "STATE_MACHINE_ARN": "arn:aws:states:us-east-1:123456789012:stateMachine:test",
-    })
+    }
+
+    @staticmethod
+    def _event(body=None, raw=None):
+        return {"body": raw if raw is not None else json.dumps(body)}
+
+    @staticmethod
+    def _wire(mock_boto3):
+        table, sfn = MagicMock(), MagicMock()
+        mock_boto3.resource.return_value.Table.return_value = table
+        mock_boto3.client.return_value = sfn
+        return table, sfn
+
+    @patch.dict(os.environ, ENV)
     @patch("backend.lambdas.trip_submission.handler.boto3")
-    def test_successful_submission(self, mock_boto3):
-        mock_table = MagicMock()
-        mock_dynamodb = MagicMock()
-        mock_dynamodb.Table.return_value = mock_table
-        mock_sfn = MagicMock()
-
-        def resource_side_effect(service):
-            if service == "dynamodb":
-                return mock_dynamodb
-            raise ValueError(f"Unexpected resource: {service}")
-
-        def client_side_effect(service):
-            if service == "stepfunctions":
-                return mock_sfn
-            raise ValueError(f"Unexpected client: {service}")
-
-        mock_boto3.resource.side_effect = resource_side_effect
-        mock_boto3.client.side_effect = client_side_effect
-
-        event = self._make_event({
-            "query": "Trip to Rajasthan",
-            "dates": {"start": "2025-03-01", "end": "2025-03-05"},
-            "budget": 40000,
-        })
-
-        result = handler(event, None)
+    def test_successful_submission_stores_source_and_travelers(self, mock_boto3):
+        table, sfn = self._wire(mock_boto3)
+        result = handler(self._event(_body(travelers=3, preferences=["food"])), None)
 
         assert result["statusCode"] == 200
-        body = json.loads(result["body"])
-        assert "itinerary_id" in body
-
-        # Verify DynamoDB put_item was called
-        mock_table.put_item.assert_called_once()
-        item = mock_table.put_item.call_args[1]["Item"]
+        assert uuid.UUID(json.loads(result["body"])["itinerary_id"]).version == 4
+        item = table.put_item.call_args[1]["Item"]
         assert item["status"] == "started"
-        assert item["agents_status"]["destination_researcher"] == "pending"
-        assert item["agents_status"]["budget_optimizer"] == "pending"
-        assert item["agents_status"]["weather_analyzer"] == "pending"
-        assert item["agents_status"]["experience_curator"] == "pending"
+        assert item["trip_request"]["source"] == "Chennai"
+        assert item["trip_request"]["travelers"] == 3
+        assert item["trip_request"]["preferences"] == ["food"]
+        assert set(item["agents_status"]) == {
+            "destination_researcher", "budget_optimizer", "weather_analyzer", "experience_curator",
+        }
+        sfn_input = json.loads(sfn.start_execution.call_args[1]["input"])
+        assert sfn_input["trip_request"]["source"] == "Chennai"
 
-        # Verify Step Functions start_execution was called
-        mock_sfn.start_execution.assert_called_once()
+    @patch.dict(os.environ, ENV)
+    @patch("backend.lambdas.trip_submission.handler.boto3")
+    def test_travelers_default_to_one(self, mock_boto3):
+        table, _ = self._wire(mock_boto3)
+        handler(self._event(_body()), None)
+        assert table.put_item.call_args[1]["Item"]["trip_request"]["travelers"] == 1
 
     def test_invalid_json_body(self):
-        event = self._make_event(body_str="not json")
-        result = handler(event, None)
+        result = handler(self._event(raw="not json"), None)
         assert result["statusCode"] == 400
-        body = json.loads(result["body"])
-        assert "Invalid JSON" in body["error"]
+        assert "Invalid JSON" in json.loads(result["body"])["error"]
 
     def test_missing_body(self):
-        event = {"body": None}
-        result = handler(event, None)
-        assert result["statusCode"] == 400
+        assert handler({"body": None}, None)["statusCode"] == 400
 
     def test_validation_failure_returns_400_with_details(self):
-        event = self._make_event({})
-        result = handler(event, None)
+        result = handler(self._event({}), None)
+        body = json.loads(result["body"])
         assert result["statusCode"] == 400
-        body = json.loads(result["body"])
         assert body["error"] == "Validation failed"
-        assert isinstance(body["details"], list)
-        assert len(body["details"]) == 4
-
-    @patch.dict(os.environ, {
-        "ITINERARY_TABLE_NAME": "test-table",
-        "STATE_MACHINE_ARN": "arn:aws:states:us-east-1:123456789012:stateMachine:test",
-    })
-    @patch("backend.lambdas.trip_submission.handler.boto3")
-    def test_preferences_included_when_provided(self, mock_boto3):
-        mock_table = MagicMock()
-        mock_dynamodb = MagicMock()
-        mock_dynamodb.Table.return_value = mock_table
-        mock_sfn = MagicMock()
-
-        mock_boto3.resource.return_value = mock_dynamodb
-        mock_boto3.client.return_value = mock_sfn
-
-        event = self._make_event({
-            "query": "Trip to Kerala",
-            "dates": {"start": "2025-02-01", "end": "2025-02-07"},
-            "budget": 30000,
-            "preferences": ["food", "culture"],
-        })
-
-        result = handler(event, None)
-        assert result["statusCode"] == 200
-
-        item = mock_table.put_item.call_args[1]["Item"]
-        assert item["trip_request"]["preferences"] == ["food", "culture"]
-
-    @patch.dict(os.environ, {
-        "ITINERARY_TABLE_NAME": "test-table",
-        "STATE_MACHINE_ARN": "arn:aws:states:us-east-1:123456789012:stateMachine:test",
-    })
-    @patch("backend.lambdas.trip_submission.handler.boto3")
-    def test_itinerary_id_is_uuid_v4(self, mock_boto3):
-        mock_table = MagicMock()
-        mock_dynamodb = MagicMock()
-        mock_dynamodb.Table.return_value = mock_table
-        mock_sfn = MagicMock()
-
-        mock_boto3.resource.return_value = mock_dynamodb
-        mock_boto3.client.return_value = mock_sfn
-
-        event = self._make_event({
-            "query": "Trip to Goa",
-            "dates": {"start": "2025-01-10", "end": "2025-01-15"},
-            "budget": 50000,
-        })
-
-        result = handler(event, None)
-        body = json.loads(result["body"])
-        import uuid as uuid_mod
-        parsed = uuid_mod.UUID(body["itinerary_id"])
-        assert parsed.version == 4
+        assert len(body["details"]) == 5
 
     def test_cors_headers_present(self):
-        event = self._make_event({})
-        result = handler(event, None)
+        result = handler(self._event({}), None)
         assert result["headers"]["Access-Control-Allow-Origin"] == "*"
-        assert result["headers"]["Content-Type"] == "application/json"
